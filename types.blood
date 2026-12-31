@@ -1,0 +1,693 @@
+/// Complete RFC 9083 ICANN RDAP Data Model covering all Common Data Structures (§4),
+/// all 5 Object Classes (§5: `Domain`, `Entity`, `Nameserver`, `Autnum`, `IpNetwork`),
+/// CIDR0 extension (`cidr0_cidrs`), DNSSEC (`secureDNS`, `dsData`, `keyData`),
+/// IDN variants, search result containers, `ErrorResponse` (§6), and `Help` (§7).
+namespace rdap_wire
+
+/// RFC 9083 §4.2 Link structure.
+@derive(Eq, Show)
+pub struct Link {
+    /// Context URI (`value`).
+    pub value: Option<str>
+    /// Link relation type (`rel`, e.g. `"self"`, `"related"`, `"terms-of-service"`).
+    pub rel: Option<str>
+    /// Target URI (`href`).
+    pub href: Option<str>
+    /// Language tag(s) (`hreflang` — RFC 9083 array of strings or lenient single string).
+    pub hreflang: Vec<str>
+    /// Human-readable link title (`title`).
+    pub title: Option<str>
+    /// Target media descriptor (`media`).
+    pub media: Option<str>
+    /// Media type (`type`, e.g. `"application/rdap+json"`, `"text/html"`).
+    pub link_type: Option<str>
+}
+
+/// RFC 9083 §4.3 Notice or Remark structure.
+@derive(Eq, Show)
+pub struct NoticeOrRemark {
+    /// Optional title (`title`).
+    pub title: Option<str>
+    /// Optional registered IANA type (`type`).
+    pub notice_type: Option<str>
+    /// Human-readable lines (`description`).
+    pub description: Vec<str>
+    /// Associated links (`links`).
+    pub links: Vec<Link>
+}
+
+/// RFC 9083 §4.5 Event structure.
+@derive(Eq, Show)
+pub struct Event {
+    /// Registered event action (`eventAction`, e.g. `"registration"`, `"last changed"`, `"expiration"`).
+    pub event_action: Option<str>
+    /// Optional actor handle (`eventActor`).
+    pub event_actor: Option<str>
+    /// RFC 3339 timestamp string (`eventDate`).
+    pub event_date: Option<str>
+    /// Associated links (`links`).
+    pub links: Vec<Link>
+}
+
+/// RFC 9083 §4.8 Public Identifier structure.
+@derive(Eq, Show)
+pub struct PublicId {
+    /// Identifier scheme (`type`, e.g. `"IANA Registrar ID"`).
+    pub id_type: Option<str>
+    /// Identifier value (`identifier`, e.g. `"292"`).
+    pub identifier: Option<str>
+}
+
+/// RFC 9083 §5.2 Nameserver IP address set (`ipAddresses`).
+@derive(Eq, Show)
+pub struct IpAddresses {
+    /// IPv4 glue addresses (`v4`).
+    pub v4: Vec<str>
+    /// IPv6 glue addresses (`v6`).
+    pub v6: Vec<str>
+}
+
+/// RFC 9083 §5.3 IDN variant name (`variantNames` element).
+@derive(Eq, Show)
+pub struct VariantName {
+    /// ASCII A-label / LDH name (`ldhName`).
+    pub ldh_name: Option<str>
+    /// Unicode U-label name (`unicodeName`).
+    pub unicode_name: Option<str>
+}
+
+/// RFC 9083 §5.3 IDN variant group (`variants` element).
+@derive(Eq, Show)
+pub struct Variant {
+    /// Variant relation tags (`relation`, e.g. `"registered"`, `"conjoined"`).
+    pub relations: Vec<str>
+    /// IDN table identifier (`idnTable`).
+    pub idn_table: Option<str>
+    /// Variant domain names (`variantNames`).
+    pub variant_names: Vec<VariantName>
+}
+
+/// RFC 9083 §5.3 DNSSEC Delegation Signer record (`dsData` element).
+@derive(Eq, Show)
+pub struct DsData {
+    /// DNSSEC key tag (`keyTag`).
+    pub key_tag: Option<u32>
+    /// DNSSEC cryptographic algorithm number (`algorithm`, e.g. `8`, `13`).
+    pub algorithm: Option<u8>
+    /// Hex-encoded digest (`digest`).
+    pub digest: Option<str>
+    /// Digest hash type (`digestType`, e.g. `2` = SHA-256).
+    pub digest_type: Option<u8>
+    /// Optional links (`links`).
+    pub links: Vec<Link>
+    /// Optional events (`events`).
+    pub events: Vec<Event>
+}
+
+/// RFC 9083 §5.3 DNSSEC DNSKEY record (`keyData` element).
+@derive(Eq, Show)
+pub struct KeyData {
+    /// DNSKEY flags (`flags`, e.g. `256` ZSK, `257` KSK).
+    pub flags: Option<u16>
+    /// DNSKEY protocol (`protocol`, typically `3`).
+    pub protocol: Option<u8>
+    /// Base64-encoded public key (`publicKey`).
+    pub public_key: Option<str>
+    /// DNSSEC cryptographic algorithm number (`algorithm`).
+    pub algorithm: Option<u8>
+    /// Optional links (`links`).
+    pub links: Vec<Link>
+    /// Optional events (`events`).
+    pub events: Vec<Event>
+}
+
+/// RFC 9083 §5.3 DNSSEC metadata (`secureDNS`).
+@derive(Eq, Show)
+pub struct SecureDns {
+    /// Whether the zone is signed (`zoneSigned`).
+    pub zone_signed: Option<bool>
+    /// Whether DS/key records are published in the parent zone (`delegationSigned`).
+    pub delegation_signed: Option<bool>
+    /// Maximum signature validity period in seconds (`maxSigLife`).
+    pub max_sig_life: Option<u64>
+    /// Delegation Signer records (`dsData`).
+    pub ds_data: Vec<DsData>
+    /// DNSKEY records (`keyData`).
+    pub key_data: Vec<KeyData>
+}
+
+/// Address family discriminator for the CIDR0 extension (`v4prefix` vs `v6prefix`).
+@derive(Copy, Eq, Show)
+pub enum Cidr0PrefixKind {
+    V4
+    V6
+}
+
+/// CIDR0 extension entry (`cidr0_cidrs` element) widely returned by ARIN, RIPE, APNIC, LACNIC, AFRINIC.
+@derive(Eq, Show)
+pub struct Cidr0Cidr {
+    /// Prefix address family (`V4` -> `"v4prefix"`, `V6` -> `"v6prefix"`).
+    pub kind: Cidr0PrefixKind
+    /// Network prefix string (e.g. `"192.0.2.0"` or `"2001:db8::"`).
+    pub prefix: str
+    /// Prefix length in bits (`0..=32` for IPv4, `0..=128` for IPv6).
+    pub length: Option<u8>
+}
+
+/// Classification of any RFC 9083 RDAP response object or container.
+@derive(Copy, Eq, Show)
+pub enum ObjectClass {
+    Domain
+    Entity
+    Nameserver
+    Autnum
+    IpNetwork
+    DomainSearchResults
+    EntitySearchResults
+    NameserverSearchResults
+    ErrorResponse
+    Help
+}
+
+/// RFC 9083 §5.5 Autonomous System Number object class (`"objectClassName": "autnum"`).
+@derive(Eq, Show)
+pub struct Autnum {
+    /// Conformance tags (`rdapConformance`, present on root responses).
+    pub rdap_conformance: Vec<str>
+    /// Service notices (`notices`, present on root responses).
+    pub notices: Vec<NoticeOrRemark>
+    /// RFC 5646 response language tag (`lang`).
+    pub lang: Option<str>
+    /// Registry-unique handle (`handle`).
+    pub handle: Option<str>
+    /// Starting 32-bit ASN (`startAutnum`).
+    pub start_autnum: Option<u32>
+    /// Ending 32-bit ASN (`endAutnum`).
+    pub end_autnum: Option<u32>
+    /// Network/AS name (`name`).
+    pub name: Option<str>
+    /// RIR classification (`type`, e.g. `"DIRECT ALLOCATION"`).
+    pub autnum_type: Option<str>
+    /// EPP/RDAP status indicators (`status`).
+    pub status: Vec<str>
+    /// Two-letter ISO 3166-1 country code (`country`).
+    pub country: Option<str>
+    /// Associated entities (`entities`).
+    pub entities: Vec<Entity>
+    /// Object remarks (`remarks`).
+    pub remarks: Vec<NoticeOrRemark>
+    /// Hypermedia links (`links`).
+    pub links: Vec<Link>
+    /// Lifecycle events (`events`).
+    pub events: Vec<Event>
+    /// Legacy WHOIS server hostname (`port43`).
+    pub port43: Option<str>
+}
+
+/// RFC 9083 §5.4 IP Network object class (`"objectClassName": "ip network"`).
+@derive(Eq, Show)
+pub struct IpNetwork {
+    /// Conformance tags (`rdapConformance`, present on root responses).
+    pub rdap_conformance: Vec<str>
+    /// Service notices (`notices`, present on root responses).
+    pub notices: Vec<NoticeOrRemark>
+    /// RFC 5646 response language tag (`lang`).
+    pub lang: Option<str>
+    /// Registry-unique network handle (`handle`).
+    pub handle: Option<str>
+    /// Starting IP address (`startAddress`).
+    pub start_address: Option<str>
+    /// Ending IP address (`endAddress`).
+    pub end_address: Option<str>
+    /// IP protocol version (`ipVersion`: `"v4"` or `"v6"`).
+    pub ip_version: Option<str>
+    /// Network name (`name`).
+    pub name: Option<str>
+    /// RIR network type (`type`, e.g. `"DIRECT ALLOCATION"`, `"ASSIGNED PA"`).
+    pub network_type: Option<str>
+    /// Two-letter country code (`country`).
+    pub country: Option<str>
+    /// Parent network handle (`parentHandle`).
+    pub parent_handle: Option<str>
+    /// CIDR0 prefix blocks (`cidr0_cidrs`).
+    pub cidr0_cidrs: Vec<Cidr0Cidr>
+    /// Associated entities (`entities`).
+    pub entities: Vec<Entity>
+    /// EPP/RDAP status indicators (`status`).
+    pub status: Vec<str>
+    /// Object remarks (`remarks`).
+    pub remarks: Vec<NoticeOrRemark>
+    /// Hypermedia links (`links`).
+    pub links: Vec<Link>
+    /// Lifecycle events (`events`).
+    pub events: Vec<Event>
+    /// Legacy WHOIS server hostname (`port43`).
+    pub port43: Option<str>
+}
+
+/// RFC 9083 §5.2 Nameserver object class (`"objectClassName": "nameserver"`).
+@derive(Eq, Show)
+pub struct Nameserver {
+    /// Conformance tags (`rdapConformance`, present on root responses).
+    pub rdap_conformance: Vec<str>
+    /// Service notices (`notices`, present on root responses).
+    pub notices: Vec<NoticeOrRemark>
+    /// RFC 5646 response language tag (`lang`).
+    pub lang: Option<str>
+    /// Registry-unique handle (`handle`).
+    pub handle: Option<str>
+    /// ASCII LDH host name (`ldhName`).
+    pub ldh_name: Option<str>
+    /// Unicode IDN host name (`unicodeName`).
+    pub unicode_name: Option<str>
+    /// Glue IP addresses (`ipAddresses`).
+    pub ip_addresses: Option<IpAddresses>
+    /// Associated entities (`entities`).
+    pub entities: Vec<Entity>
+    /// EPP/RDAP status indicators (`status`).
+    pub status: Vec<str>
+    /// Object remarks (`remarks`).
+    pub remarks: Vec<NoticeOrRemark>
+    /// Hypermedia links (`links`).
+    pub links: Vec<Link>
+    /// Lifecycle events (`events`).
+    pub events: Vec<Event>
+    /// Legacy WHOIS server hostname (`port43`).
+    pub port43: Option<str>
+}
+
+/// RFC 9083 §5.1 Entity object class (`"objectClassName": "entity"`).
+@derive(Eq, Show)
+pub struct Entity {
+    /// Conformance tags (`rdapConformance`, present on root responses).
+    pub rdap_conformance: Vec<str>
+    /// Service notices (`notices`, present on root responses).
+    pub notices: Vec<NoticeOrRemark>
+    /// RFC 5646 response language tag (`lang`).
+    pub lang: Option<str>
+    /// Registry-unique handle (`handle`).
+    pub handle: Option<str>
+    /// Contact details encoded as RFC 7095 jCard (`vcardArray`).
+    pub vcard: Option<JCard>
+    /// Entity roles (`roles`, e.g. `"registrar"`, `"registrant"`, `"technical"`, `"abuse"`).
+    pub roles: Vec<str>
+    /// Public identifiers (`publicIds`, e.g. IANA Registrar ID).
+    pub public_ids: Vec<PublicId>
+    /// Nested sub-entities (`entities`, e.g. registrar abuse contact).
+    pub entities: Vec<Entity>
+    /// Object remarks (`remarks`).
+    pub remarks: Vec<NoticeOrRemark>
+    /// Hypermedia links (`links`).
+    pub links: Vec<Link>
+    /// Lifecycle events (`events`).
+    pub events: Vec<Event>
+    /// Events where this entity acted as `eventActor` (`asEventActor`).
+    pub as_event_actor: Vec<Event>
+    /// EPP/RDAP status indicators (`status`).
+    pub status: Vec<str>
+    /// Legacy WHOIS server hostname (`port43`).
+    pub port43: Option<str>
+    /// Associated IP networks (`networks`).
+    pub networks: Vec<IpNetwork>
+    /// Associated autonomous system numbers (`autnums`).
+    pub autnums: Vec<Autnum>
+}
+
+/// RFC 9083 §5.3 Domain object class (`"objectClassName": "domain"`).
+@derive(Eq, Show)
+pub struct Domain {
+    /// Conformance tags (`rdapConformance`, present on root responses).
+    pub rdap_conformance: Vec<str>
+    /// Service notices (`notices`, present on root responses).
+    pub notices: Vec<NoticeOrRemark>
+    /// RFC 5646 response language tag (`lang`).
+    pub lang: Option<str>
+    /// Registry-unique handle (`handle`).
+    pub handle: Option<str>
+    /// ASCII LDH domain name (`ldhName`).
+    pub ldh_name: Option<str>
+    /// Unicode IDN domain name (`unicodeName`).
+    pub unicode_name: Option<str>
+    /// IDN domain variants (`variants`).
+    pub variants: Vec<Variant>
+    /// Delegated nameservers (`nameservers`).
+    pub nameservers: Vec<Nameserver>
+    /// DNSSEC delegation metadata (`secureDNS`).
+    pub secure_dns: Option<SecureDns>
+    /// Associated entities (`entities`).
+    pub entities: Vec<Entity>
+    /// EPP/RDAP status indicators (`status`).
+    pub status: Vec<str>
+    /// Public identifiers (`publicIds`).
+    pub public_ids: Vec<PublicId>
+    /// Object remarks (`remarks`).
+    pub remarks: Vec<NoticeOrRemark>
+    /// Hypermedia links (`links`).
+    pub links: Vec<Link>
+    /// Lifecycle events (`events`).
+    pub events: Vec<Event>
+    /// Legacy WHOIS server hostname (`port43`).
+    pub port43: Option<str>
+    /// Reverse-DNS associated IP network (`network`), boxed to keep `Domain` compact.
+    pub network: Option<std.Box<IpNetwork>>
+}
+
+/// RFC 9083 §8 Domain search results (`domainSearchResults`).
+@derive(Eq, Show)
+pub struct DomainSearchResults {
+    pub rdap_conformance: Vec<str>
+    pub notices: Vec<NoticeOrRemark>
+    pub lang: Option<str>
+    pub results: Vec<Domain>
+}
+
+/// RFC 9083 §8 Entity search results (`entitySearchResults`).
+@derive(Eq, Show)
+pub struct EntitySearchResults {
+    pub rdap_conformance: Vec<str>
+    pub notices: Vec<NoticeOrRemark>
+    pub lang: Option<str>
+    pub results: Vec<Entity>
+}
+
+/// RFC 9083 §8 Nameserver search results (`nameserverSearchResults`).
+@derive(Eq, Show)
+pub struct NameserverSearchResults {
+    pub rdap_conformance: Vec<str>
+    pub notices: Vec<NoticeOrRemark>
+    pub lang: Option<str>
+    pub results: Vec<Nameserver>
+}
+
+/// RFC 9083 §6 Error response body.
+@derive(Eq, Show)
+pub struct ErrorResponse {
+    pub rdap_conformance: Vec<str>
+    pub notices: Vec<NoticeOrRemark>
+    pub lang: Option<str>
+    /// HTTP status code (`errorCode`, e.g. `400`, `404`, `429`, `501`).
+    pub error_code: u16
+    /// Short error title (`title`).
+    pub title: Option<str>
+    /// Detailed error description lines (`description`).
+    pub description: Vec<str>
+}
+
+/// RFC 9083 §7 Help response body.
+@derive(Eq, Show)
+pub struct Help {
+    pub rdap_conformance: Vec<str>
+    pub notices: Vec<NoticeOrRemark>
+    pub lang: Option<str>
+}
+
+/// Unified RFC 9083 RDAP response enum.
+@derive(Eq, Show)
+pub enum RdapResponse {
+    Domain(Domain)
+    Entity(Entity)
+    Nameserver(Nameserver)
+    Autnum(Autnum)
+    IpNetwork(IpNetwork)
+    DomainSearchResults(DomainSearchResults)
+    EntitySearchResults(EntitySearchResults)
+    NameserverSearchResults(NameserverSearchResults)
+    ErrorResponse(ErrorResponse)
+    Help(Help)
+}
+
+// ---------------------------------------------------------------------------
+// Default Constructors & Ergonomic Helpers
+// ---------------------------------------------------------------------------
+
+/// Construct an empty `Link`.
+pub fn Link.new() -> Link {
+    Link {
+        value: .None,
+        rel: .None,
+        href: .None,
+        hreflang: [],
+        title: .None,
+        media: .None,
+        link_type: .None,
+    }
+}
+
+/// Construct a standard RFC 9083 `Link` with required `value`, `rel`, and `href`.
+pub fn Link.basic(value: str, rel: str, href: str, link_type: Option<str>) -> Link {
+    Link {
+        value: .Some(value.clone()),
+        rel: .Some(rel.clone()),
+        href: .Some(href.clone()),
+        hreflang: [],
+        title: .None,
+        media: .None,
+        link_type: link_type.clone(),
+    }
+}
+
+/// Construct an empty `NoticeOrRemark`.
+pub fn NoticeOrRemark.new() -> NoticeOrRemark {
+    NoticeOrRemark {
+        title: .None,
+        notice_type: .None,
+        description: [],
+        links: [],
+    }
+}
+
+/// Construct an empty `Event`.
+pub fn Event.new() -> Event {
+    Event {
+        event_action: .None,
+        event_actor: .None,
+        event_date: .None,
+        links: [],
+    }
+}
+
+/// Construct an `Event` with action and RFC 3339 date.
+pub fn Event.basic(action: str, date: str) -> Event {
+    Event {
+        event_action: .Some(action.clone()),
+        event_actor: .None,
+        event_date: .Some(date.clone()),
+        links: [],
+    }
+}
+
+/// Construct an empty `PublicId`.
+pub fn PublicId.new() -> PublicId {
+    PublicId { id_type: .None, identifier: .None }
+}
+
+/// Construct an empty `IpAddresses`.
+pub fn IpAddresses.new() -> IpAddresses {
+    IpAddresses { v4: [], v6: [] }
+}
+
+/// Construct an empty `SecureDns`.
+pub fn SecureDns.new() -> SecureDns {
+    SecureDns {
+        zone_signed: .None,
+        delegation_signed: .None,
+        max_sig_life: .None,
+        ds_data: [],
+        key_data: [],
+    }
+}
+
+/// Construct an empty `Domain`.
+pub fn Domain.new() -> Domain {
+    Domain {
+        rdap_conformance: [],
+        notices: [],
+        lang: .None,
+        handle: .None,
+        ldh_name: .None,
+        unicode_name: .None,
+        variants: [],
+        nameservers: [],
+        secure_dns: .None,
+        entities: [],
+        status: [],
+        public_ids: [],
+        remarks: [],
+        links: [],
+        events: [],
+        port43: .None,
+        network: .None,
+    }
+}
+
+/// Construct an empty `Entity`.
+pub fn Entity.new() -> Entity {
+    Entity {
+        rdap_conformance: [],
+        notices: [],
+        lang: .None,
+        handle: .None,
+        vcard: .None,
+        roles: [],
+        public_ids: [],
+        entities: [],
+        remarks: [],
+        links: [],
+        events: [],
+        as_event_actor: [],
+        status: [],
+        port43: .None,
+        networks: [],
+        autnums: [],
+    }
+}
+
+/// Construct an empty `Nameserver`.
+pub fn Nameserver.new() -> Nameserver {
+    Nameserver {
+        rdap_conformance: [],
+        notices: [],
+        lang: .None,
+        handle: .None,
+        ldh_name: .None,
+        unicode_name: .None,
+        ip_addresses: .None,
+        entities: [],
+        status: [],
+        remarks: [],
+        links: [],
+        events: [],
+        port43: .None,
+    }
+}
+
+/// Construct an empty `Autnum`.
+pub fn Autnum.new() -> Autnum {
+    Autnum {
+        rdap_conformance: [],
+        notices: [],
+        lang: .None,
+        handle: .None,
+        start_autnum: .None,
+        end_autnum: .None,
+        name: .None,
+        autnum_type: .None,
+        status: [],
+        country: .None,
+        entities: [],
+        remarks: [],
+        links: [],
+        events: [],
+        port43: .None,
+    }
+}
+
+/// Construct an empty `IpNetwork`.
+pub fn IpNetwork.new() -> IpNetwork {
+    IpNetwork {
+        rdap_conformance: [],
+        notices: [],
+        lang: .None,
+        handle: .None,
+        start_address: .None,
+        end_address: .None,
+        ip_version: .None,
+        name: .None,
+        network_type: .None,
+        country: .None,
+        parent_handle: .None,
+        cidr0_cidrs: [],
+        entities: [],
+        status: [],
+        remarks: [],
+        links: [],
+        events: [],
+        port43: .None,
+    }
+}
+
+/// True if `entity` carries the given RDAP role (exact match, e.g. `"registrar"`).
+pub fn Entity.has_role(e: Entity, role: str) -> bool {
+    let i: u64 = 0u64
+    while i < e.roles.len() {
+        if e.roles[i] == role {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// True if `link` has `rel == target_rel`.
+pub fn Link.is_relation(l: Link, target_rel: str) -> bool {
+    if l.rel is .Some(r) { r == target_rel } else { false }
+}
+
+/// Find the first `self` link in a list of links.
+pub fn find_self_link(links: Vec<Link>) -> Option<Link> {
+    let i: u64 = 0u64
+    while i < links.len() {
+        if links[i].is_relation("self") {
+            return .Some(links[i].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Find the first entity with the given role in a list of entities.
+pub fn find_entity_by_role(entities: Vec<Entity>, role: str) -> Option<Entity> {
+    let i: u64 = 0u64
+    while i < entities.len() {
+        if entities[i].has_role(role) {
+            return .Some(entities[i].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Return the `ObjectClass` variant of `resp`.
+pub fn RdapResponse.object_class(resp: RdapResponse) -> ObjectClass {
+    match resp {
+        .Domain(_) => .Domain,
+        .Entity(_) => .Entity,
+        .Nameserver(_) => .Nameserver,
+        .Autnum(_) => .Autnum,
+        .IpNetwork(_) => .IpNetwork,
+        .DomainSearchResults(_) => .DomainSearchResults,
+        .EntitySearchResults(_) => .EntitySearchResults,
+        .NameserverSearchResults(_) => .NameserverSearchResults,
+        .ErrorResponse(_) => .ErrorResponse,
+        .Help(_) => .Help,
+    }
+}
+
+/// Return true if the top-level `rdapConformance` contains `ext`.
+pub fn RdapResponse.has_conformance(resp: RdapResponse, ext: str) -> bool {
+    let list: Vec<str> = match resp {
+        .Domain(d) => d.rdap_conformance,
+        .Entity(e) => e.rdap_conformance,
+        .Nameserver(ns) => ns.rdap_conformance,
+        .Autnum(a) => a.rdap_conformance,
+        .IpNetwork(net) => net.rdap_conformance,
+        .DomainSearchResults(s) => s.rdap_conformance,
+        .EntitySearchResults(s) => s.rdap_conformance,
+        .NameserverSearchResults(s) => s.rdap_conformance,
+        .ErrorResponse(er) => er.rdap_conformance,
+        .Help(h) => h.rdap_conformance,
+    }
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i] == ext {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// True if `err` represents an HTTP 3xx redirect (`300..=399`).
+pub fn ErrorResponse.is_redirect(err: ErrorResponse) -> bool {
+    err.error_code >= 300u16 && err.error_code < 400u16
+}

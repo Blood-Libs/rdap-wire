@@ -1,0 +1,236 @@
+/// Zero-allocation error taxonomy (`RdapError`), half-open `ByteSpan`,
+/// protocol constants, and slice comparison helpers for RFC 9083 / RFC 9082
+/// ICANN RDAP wire processing.
+///
+/// Every error variant and span type is `@derive(Copy, Eq, Show)` so
+/// zero-allocation streaming APIs (`RdapSummaryScanner`, `scan_rdap_summary`,
+/// `is_valid_rfc3339`) remain completely heap-free on both success and failure.
+namespace rdap_wire
+
+/// Maximum JSON container nesting depth permitted by the streaming parser and scanner.
+pub const MAX_DEPTH: u64 = 32u64
+
+/// Canonical RDAP JSON media type (RFC 7480 §4.2).
+pub const RDAP_MEDIA_TYPE: str = "application/rdap+json"
+
+/// Canonical RDAP level 0 conformance identifier (RFC 9083 §4.1).
+pub const RDAP_LEVEL_0: str = "rdap_level_0"
+
+/// Canonical CIDR0 extension conformance identifier.
+pub const RDAP_EXT_CIDR0: str = "cidr0"
+
+/// All recoverable parsing, jCard, query-path, and writer errors.
+@derive(Copy, Eq, Show)
+pub enum RdapError {
+    /// Input buffer was empty or whitespace-only.
+    EmptyInput
+    /// Input bytes were not valid UTF-8 at offset `at`.
+    InvalidUtf8 { pub at: u64 }
+    /// JSON syntax was malformed at byte offset `at`.
+    MalformedJson { pub at: u64 }
+    /// Input ended unexpectedly while reading a JSON token or container.
+    UnexpectedEof { pub at: u64 }
+    /// Encountered an unexpected byte or trailing garbage at offset `at`.
+    UnexpectedToken { pub at: u64 }
+    /// JSON container nesting exceeded `MAX_DEPTH` (`32`).
+    DepthLimitExceeded { pub at: u64 }
+    /// JSON string contained an invalid backslash or `\uXXXX` escape sequence.
+    InvalidEscape { pub at: u64 }
+    /// JSON numeric literal was malformed or not an integer where required.
+    InvalidNumber { pub at: u64 }
+    /// Integer literal overflowed its target width (`u8`/`u16`/`u32`/`u64`/`i64`).
+    IntegerOverflow { pub at: u64 }
+    /// JSON value had the wrong type for the expected RFC 9083 field.
+    WrongJsonType { pub at: u64 }
+    /// `objectClassName` was not a recognized RFC 9083 object class.
+    UnknownObjectClass { pub at: u64 }
+    /// Top-level JSON object did not match any RFC 9083 response class.
+    UnknownResponseType { pub at: u64 }
+    /// `vcardArray` did not conform to RFC 7095 `["vcard", [...]]`.
+    InvalidVCard { pub at: u64 }
+    /// RFC 9082 query path or query string was malformed.
+    InvalidQuery { pub at: u64 }
+    /// Percent-encoded sequence (`%XX`) in a query path was invalid.
+    InvalidPercentEncoding { pub at: u64 }
+    /// Writer received invalid input that cannot be encoded as valid RDAP JSON.
+    InvalidWriterInput
+}
+
+/// Zero-copy half-open byte span `[start, end)` referencing a source buffer.
+@derive(Copy, Eq, Show)
+pub struct ByteSpan {
+    /// Inclusive starting byte offset.
+    pub start: u64
+    /// Exclusive ending byte offset.
+    pub end: u64
+}
+
+/// Construct an empty `ByteSpan` covering `[0, 0)`.
+@inline(always)
+pub fn ByteSpan.empty() -> ByteSpan {
+    ByteSpan { start: 0u64, end: 0u64 }
+}
+
+/// Construct a `ByteSpan` covering `[start, end)`.
+@inline(always)
+pub fn ByteSpan.new(start: u64, end: u64) -> ByteSpan {
+    ByteSpan { start, end }
+}
+
+/// Byte length covered by `sp`.
+@inline(always)
+pub fn ByteSpan.len(sp: ByteSpan) -> u64 {
+    if sp.end > sp.start { sp.end - sp.start } else { 0u64 }
+}
+
+/// True if `sp` covers zero bytes.
+@inline(always)
+pub fn ByteSpan.is_empty(sp: ByteSpan) -> bool {
+    sp.end <= sp.start
+}
+
+/// Borrow the byte slice covered by `sp` inside `src`.
+@inline(always)
+pub fn ByteSpan.slice(sp: ByteSpan, src: [u8]) -> [u8] from { src } {
+    let n: u64 = src.len()
+    let s: u64 = if sp.start > n { n } else { sp.start }
+    let e: u64 = if sp.end > n { n } else if sp.end < s { s } else { sp.end }
+    src[s..e]
+}
+
+/// Zero-allocation exact byte equality between `sp` in `src` and string literal `lit`.
+@inline(always)
+pub fn ByteSpan.eq_str(sp: ByteSpan, src: [u8], lit: str) -> bool {
+    let lb: [u8] = lit
+    let n: u64 = sp.len()
+    if n != lb.len() || sp.end > src.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if src[sp.start + i] != lb[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Zero-allocation ASCII case-insensitive equality between `sp` in `src` and `lit`.
+@inline(always)
+pub fn ByteSpan.eq_ignore_ascii_case_str(sp: ByteSpan, src: [u8], lit: str) -> bool {
+    let lb: [u8] = lit
+    let n: u64 = sp.len()
+    if n != lb.len() || sp.end > src.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let a: u8 = src[sp.start + i]
+        let b: u8 = lb[i]
+        let la: u8 = if a >= 65u8 && a <= 90u8 { a + 32u8 } else { a }
+        let lb_c: u8 = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        if la != lb_c {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Zero-allocation exact byte-slice equality.
+@inline(always)
+pub fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Zero-allocation ASCII case-insensitive byte-slice equality.
+@inline(always)
+pub fn bytes_eq_ignore_ascii_case(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let ca: u8 = if a[i] >= 65u8 && a[i] <= 90u8 { a[i] + 32u8 } else { a[i] }
+        let cb: u8 = if b[i] >= 65u8 && b[i] <= 90u8 { b[i] + 32u8 } else { b[i] }
+        if ca != cb {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Zero-allocation ASCII case-insensitive string equality.
+@inline(always)
+pub fn str_eq_ignore_ascii_case(a: str, b: str) -> bool {
+    let ba: [u8] = a
+    let bb: [u8] = b
+    bytes_eq_ignore_ascii_case(ba, bb)
+}
+
+/// True if every byte of `s` is ASCII whitespace or `s` is empty.
+@inline(always)
+pub fn is_blank_str(s: str) -> bool {
+    let bs: [u8] = s
+    let i: u64 = 0u64
+    let n: u64 = bs.len()
+    while i < n {
+        let c: u8 = bs[i]
+        if c != 32u8 && c != 9u8 && c != 10u8 && c != 13u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Decode a single ASCII hex digit into `0..=15`, or fail `.InvalidEscape`.
+@inline(always)
+pub fn decode_hex_nibble(b: u8, at: u64) -> u8 fails { RdapError } {
+    if b >= 48u8 && b <= 57u8 {
+        b - 48u8
+    } else if b >= 65u8 && b <= 70u8 {
+        b - 55u8
+    } else if b >= 97u8 && b <= 102u8 {
+        b - 87u8
+    } else {
+        fail .InvalidEscape { at }
+    }
+}
+
+/// Parse an unsigned decimal integer from raw ASCII bytes `[u8]` with overflow checking.
+pub fn parse_u64_ascii(bs: [u8], at: u64) -> u64 fails { RdapError } {
+    let n: u64 = bs.len()
+    if n == 0u64 {
+        fail .InvalidNumber { at }
+    }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = bs[i]
+        if c < 48u8 || c > 57u8 {
+            fail .InvalidNumber { at: at + i }
+        }
+        let d: u64 = (c - 48u8).to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 {
+            fail .IntegerOverflow { at: at + i }
+        }
+        acc = acc * 10u64 + d
+        i += 1u64
+    }
+    acc
+}

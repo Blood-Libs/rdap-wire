@@ -1,0 +1,747 @@
+/// Comprehensive unit & integration test suite for `rdap_wire` covering all
+/// RFC 9083 object classes, RFC 7095 jCard, CIDR0, DNSSEC, IDN variants,
+/// search results, ErrorResponse, Help, lenient server quirks, RFC 9082 query
+/// path parsing/building, RFC 9083 conformance validation, canonical JSON
+/// round-trips, escape/surrogate handling, and malformed-input rejection.
+namespace rdap_wire
+
+// ---------------------------------------------------------------------------
+// 1. Domain + SecureDNS + Nameservers + Nested Entities + jCard
+// ---------------------------------------------------------------------------
+
+test "parse_verisign_domain_full" {
+    let json: str = "{\n  \"rdapConformance\": [\"rdap_level_0\", \"icann_rdap_response_profile_1\", \"icann_rdap_technical_implementation_guide_1\"],\n  \"objectClassName\": \"domain\",\n  \"handle\": \"2336799_DOMAIN_COM-VRSN\",\n  \"ldhName\": \"EXAMPLE.COM\",\n  \"status\": [\"client delete prohibited\", \"client transfer prohibited\", \"client update prohibited\"],\n  \"port43\": \"whois.verisign-grs.com\",\n  \"links\": [\n    {\n      \"value\": \"https://rdap.verisign.com/com/v1/domain/EXAMPLE.COM\",\n      \"rel\": \"self\",\n      \"href\": \"https://rdap.verisign.com/com/v1/domain/EXAMPLE.COM\",\n      \"hreflang\": [\"en\", \"pt-BR\"],\n      \"title\": \"Self Link\",\n      \"media\": \"screen\",\n      \"type\": \"application/rdap+json\"\n    }\n  ],\n  \"events\": [\n    {\"eventAction\": \"registration\", \"eventDate\": \"1995-08-14T04:00:00Z\"},\n    {\"eventAction\": \"expiration\", \"eventDate\": \"2027-08-13T04:00:00Z\"},\n    {\"eventAction\": \"last changed\", \"eventActor\": \"REG-292\", \"eventDate\": \"2026-08-14T07:01:31Z\"}\n  ],\n  \"secureDNS\": {\n    \"zoneSigned\": true,\n    \"delegationSigned\": true,\n    \"maxSigLife\": 604800,\n    \"dsData\": [\n      {\n        \"keyTag\": 370,\n        \"algorithm\": 13,\n        \"digestType\": 2,\n        \"digest\": \"BE74359954660069D5C63D200C39F5603827D7DD02B56F120EE9F3A86764247C\"\n      }\n    ],\n    \"keyData\": [\n      {\n        \"flags\": 257,\n        \"protocol\": 3,\n        \"algorithm\": 13,\n        \"publicKey\": \"mdsswUyr3DPW132mOi8V9xESWE8jTo0dxCjjnopKl+GqJxpVXckHAeF+KkxLbxILfDLUT0rAK9iUzy1L53eKGQ==\"\n      }\n    ]\n  },\n  \"nameservers\": [\n    {\n      \"objectClassName\": \"nameserver\",\n      \"ldhName\": \"A.IANA-SERVERS.NET\",\n      \"ipAddresses\": {\n        \"v4\": [\"199.43.135.53\"],\n        \"v6\": [\"2001:500:8f::53\"]\n      }\n    },\n    {\n      \"objectClassName\": \"nameserver\",\n      \"ldhName\": \"B.IANA-SERVERS.NET\"\n    }\n  ],\n  \"entities\": [\n    {\n      \"objectClassName\": \"entity\",\n      \"handle\": \"376\",\n      \"roles\": [\"registrar\"],\n      \"publicIds\": [{\"type\": \"IANA Registrar ID\", \"identifier\": \"376\"}],\n      \"vcardArray\": [\n        \"vcard\",\n        [\n          [\"version\", {}, \"text\", \"4.0\"],\n          [\"fn\", {}, \"text\", \"RESERVED-Internet Assigned Numbers Authority\"],\n          [\"kind\", {}, \"text\", \"org\"],\n          [\"org\", {\"type\": \"work\"}, \"text\", \"IANA\"],\n          [\"email\", {\"type\": \"work\"}, \"text\", \"abuse@iana.org\"],\n          [\"tel\", {\"type\": [\"work\", \"voice\"], \"pref\": \"1\"}, \"uri\", \"tel:+1-310-301-5800\"],\n          [\"adr\", {\"type\": \"work\", \"cc\": \"US\", \"label\": \"12025 Waterfront Dr\\nLos Angeles, CA 90094\"}, \"text\", [\"\", \"Suite 300\", \"12025 Waterfront Dr\", \"Los Angeles\", \"CA\", \"90094\", \"United States\"]],\n          [\"contact-uri\", {}, \"uri\", \"https://www.iana.org/contact\"]\n        ]\n      ],\n      \"entities\": [\n        {\n          \"objectClassName\": \"entity\",\n          \"roles\": [\"abuse\"],\n          \"vcardArray\": [\n            \"vcard\",\n            [\n              [\"version\", {}, \"text\", \"4.0\"],\n              [\"fn\", {}, \"text\", \"IANA Abuse Desk\"],\n              [\"email\", {}, \"text\", \"abuse-desk@iana.org\"]\n            ]\n          ]\n        }\n      ]\n    }\n  ],\n  \"notices\": [\n    {\n      \"title\": \"Terms of Use\",\n      \"type\": \"result set truncated due to authorization\",\n      \"description\": [\"Service subject to Terms of Use.\", \"Copyright Verisign.\"],\n      \"links\": [{\"value\": \"https://rdap.verisign.com/com/v1/domain/EXAMPLE.COM\", \"rel\": \"terms-of-service\", \"href\": \"https://www.verisign.com/domain-names/registration-data-access-protocol/terms-service/index.xhtml\", \"type\": \"text/html\"}]\n    }\n  ]\n}"
+    let resp: RdapResponse = parse_response_str(json)?
+    assert resp.object_class() == .Domain
+    assert resp.has_conformance("rdap_level_0")
+    assert resp.has_conformance("icann_rdap_response_profile_1")
+
+    let .Domain(d) = resp else {
+        assert false
+        return
+    }
+    assert d.handle == .Some("2336799_DOMAIN_COM-VRSN")
+    assert d.ldh_name == .Some("EXAMPLE.COM")
+    assert d.port43 == .Some("whois.verisign-grs.com")
+    assert d.status.len() == 3u64
+    assert d.events.len() == 3u64
+    assert d.events[2u64].event_actor == .Some("REG-292")
+    assert d.links.len() == 1u64
+    assert d.links[0u64].hreflang.len() == 2u64
+    assert find_self_link(d.links) is .Some(_)
+
+    let .Some(sd) = d.secure_dns else {
+        assert false
+        return
+    }
+    assert sd.zone_signed == .Some(true)
+    assert sd.delegation_signed == .Some(true)
+    assert sd.max_sig_life == .Some(604800u64)
+    assert sd.ds_data.len() == 1u64
+    assert sd.ds_data[0u64].key_tag == .Some(370u32)
+    assert sd.ds_data[0u64].algorithm == .Some(13u8)
+    assert sd.ds_data[0u64].digest_type == .Some(2u8)
+    assert sd.key_data.len() == 1u64
+    assert sd.key_data[0u64].flags == .Some(257u16)
+
+    assert d.nameservers.len() == 2u64
+    let .Some(ns0_ips) = d.nameservers[0u64].ip_addresses else {
+        assert false
+        return
+    }
+    assert ns0_ips.v4.len() == 1u64
+    assert ns0_ips.v4[0u64] == "199.43.135.53"
+    assert ns0_ips.v6[0u64] == "2001:500:8f::53"
+
+    let .Some(reg) = find_entity_by_role(d.entities, "registrar") else {
+        assert false
+        return
+    }
+    assert reg.handle == .Some("376")
+    assert reg.public_ids.len() == 1u64
+    assert reg.public_ids[0u64].identifier == .Some("376")
+    assert reg.entities.len() == 1u64
+    assert reg.entities[0u64].has_role("abuse")
+
+    let .Some(jc) = reg.vcard else {
+        assert false
+        return
+    }
+    assert jc.version() == .Some("4.0")
+    assert jc.fn_name() == .Some("RESERVED-Internet Assigned Numbers Authority")
+    assert jc.kind() == .Some("org")
+    assert jc.org() == .Some("IANA")
+    assert jc.email() == .Some("abuse@iana.org")
+    assert jc.tel() == .Some("tel:+1-310-301-5800")
+    assert jc.contact_uri() == .Some("https://www.iana.org/contact")
+    let .Some(adr) = jc.adr() else {
+        assert false
+        return
+    }
+    assert adr.extended == "Suite 300"
+    assert adr.street == "12025 Waterfront Dr"
+    assert adr.locality == "Los Angeles"
+    assert adr.region_name == "CA"
+    assert adr.postal_code == "90094"
+    assert adr.country == "United States"
+    assert adr.country_code == .Some("US")
+    assert adr.label == .Some("12025 Waterfront Dr\nLos Angeles, CA 90094")
+
+    // Conformance validation must report 0 errors
+    let checks: Vec<CheckItem> = validate_response(parse_response_str(json)?)
+    assert !has_errors(checks)
+}
+
+// ---------------------------------------------------------------------------
+// 2. IDN Domain + Variants + Embedded Reverse Network
+// ---------------------------------------------------------------------------
+
+test "parse_domain_idn_variants_and_network" {
+    let json: str = "{\n  \"rdapConformance\": [\"rdap_level_0\", \"cidr0\"],\n  \"objectClassName\": \"domain\",\n  \"ldhName\": \"xn--fo-5ja.example\",\n  \"unicodeName\": \"fóo.example\",\n  \"variants\": [\n    {\n      \"relation\": [\"registered\", \"conjoined\"],\n      \"idnTable\": \".EXAMPLE Spanish\",\n      \"variantNames\": [\n        {\"ldhName\": \"xn--fo-5ja.example\", \"unicodeName\": \"fóo.example\"},\n        {\"ldhName\": \"foo.example\", \"unicodeName\": \"foo.example\"}\n      ]\n    }\n  ],\n  \"network\": {\n    \"objectClassName\": \"ip network\",\n    \"handle\": \"NET-192-0-2-0\",\n    \"startAddress\": \"192.0.2.0\",\n    \"endAddress\": \"192.0.2.255\",\n    \"ipVersion\": \"v4\",\n    \"cidr0_cidrs\": [{\"v4prefix\": \"192.0.2.0\", \"length\": 24}]\n  }\n}"
+    let d: Domain = parse_domain(json)?
+    assert d.unicode_name == .Some("fóo.example")
+    assert d.variants.len() == 1u64
+    assert d.variants[0u64].relations.len() == 2u64
+    assert d.variants[0u64].idn_table == .Some(".EXAMPLE Spanish")
+    assert d.variants[0u64].variant_names.len() == 2u64
+    let .Some(nb) = d.network else {
+        assert false
+        return
+    }
+    let nv: view IpNetwork = nb.view()
+    assert nv.handle == .Some("NET-192-0-2-0")
+    assert nv.cidr0_cidrs.len() == 1u64
+    assert nv.cidr0_cidrs[0u64].length == .Some(24u8)
+}
+
+// ---------------------------------------------------------------------------
+// 3. IPv4 & IPv6 IpNetwork with CIDR0 (ARIN / RIPE / LACNIC)
+// ---------------------------------------------------------------------------
+
+test "parse_ip_network_v4_and_v6_cidr0" {
+    let v4_json: str = "{\n  \"rdapConformance\": [\"rdap_level_0\", \"cidr0\", \"nro_rdap_profile_0\"],\n  \"arin_originas0_originautnums\": [13335],\n  \"objectClassName\": \"ip network\",\n  \"handle\": \"NET-1-1-1-0-1\",\n  \"startAddress\": \"1.1.1.0\",\n  \"endAddress\": \"1.1.1.255\",\n  \"ipVersion\": \"v4\",\n  \"name\": \"APNIC-LABS\",\n  \"type\": \"ASSIGNED PORTABLE\",\n  \"country\": \"AU\",\n  \"parentHandle\": \"NET-1-0-0-0-0\",\n  \"status\": [\"active\"],\n  \"cidr0_cidrs\": [{\"v4prefix\": \"1.1.1.0\", \"length\": 24}],\n  \"events\": [\n    {\"eventAction\": \"registration\", \"eventDate\": \"2011-08-11T00:00:00Z\"},\n    {\"eventAction\": \"last changed\", \"eventDate\": \"2024-05-01T12:30:00+00:00\"}\n  ]\n}"
+    let net4: IpNetwork = parse_ip_network(v4_json)?
+    assert net4.handle == .Some("NET-1-1-1-0-1")
+    assert net4.ip_version == .Some("v4")
+    assert net4.parent_handle == .Some("NET-1-0-0-0-0")
+    assert net4.cidr0_cidrs.len() == 1u64
+    assert net4.cidr0_cidrs[0u64].kind == .V4
+    assert net4.cidr0_cidrs[0u64].prefix == "1.1.1.0"
+    assert net4.cidr0_cidrs[0u64].length == .Some(24u8)
+    assert !has_errors(validate_response(parse_response_str(v4_json)?))
+
+    let v6_json: str = "{\n  \"rdapConformance\": [\"rdap_level_0\", \"cidr0\"],\n  \"objectClassName\": \"ip network\",\n  \"handle\": \"2001:db8::/32\",\n  \"startAddress\": \"2001:db8::\",\n  \"endAddress\": \"2001:db8:ffff:ffff:ffff:ffff:ffff:ffff\",\n  \"ipVersion\": \"v6\",\n  \"name\": \"DOC-V6-BLOCK\",\n  \"type\": \"ALLOCATED-BY-RIR\",\n  \"country\": \"BR\",\n  \"cidr0_cidrs\": [\n    {\"v6prefix\": \"2001:db8::\", \"length\": 32},\n    {\"v6prefix\": \"2001:db8:8000::\", \"length\": 33}\n  ]\n}"
+    let net6: IpNetwork = parse_ip_network(v6_json)?
+    assert net6.ip_version == .Some("v6")
+    assert net6.country == .Some("BR")
+    assert net6.cidr0_cidrs.len() == 2u64
+    assert net6.cidr0_cidrs[0u64].kind == .V6
+    assert net6.cidr0_cidrs[1u64].length == .Some(33u8)
+    assert !has_errors(validate_response(parse_response_str(v6_json)?))
+}
+
+// ---------------------------------------------------------------------------
+// 4. Autnum Object Class
+// ---------------------------------------------------------------------------
+
+test "parse_autnum_object" {
+    let json: str = "{\n  \"rdapConformance\": [\"rdap_level_0\", \"nro_rdap_profile_0\"],\n  \"objectClassName\": \"autnum\",\n  \"handle\": \"AS13335\",\n  \"startAutnum\": 13335,\n  \"endAutnum\": 13335,\n  \"name\": \"CLOUDFLARENET\",\n  \"type\": \"DIRECT ALLOCATION\",\n  \"country\": \"US\",\n  \"status\": [\"active\"],\n  \"port43\": \"whois.arin.net\",\n  \"events\": [{\"eventAction\": \"registration\", \"eventDate\": \"2010-07-14T18:35:57-04:00\"}]\n}"
+    let a: Autnum = parse_autnum(json)?
+    assert a.handle == .Some("AS13335")
+    assert a.start_autnum == .Some(13335u32)
+    assert a.end_autnum == .Some(13335u32)
+    assert a.name == .Some("CLOUDFLARENET")
+    assert a.autnum_type == .Some("DIRECT ALLOCATION")
+    assert a.country == .Some("US")
+    assert !has_errors(validate_response(parse_response_str(json)?))
+}
+
+// ---------------------------------------------------------------------------
+// 5. Nameserver Object Class
+// ---------------------------------------------------------------------------
+
+test "parse_nameserver_object" {
+    let json: str = "{\n  \"rdapConformance\": [\"rdap_level_0\"],\n  \"objectClassName\": \"nameserver\",\n  \"handle\": \"NS1-NIC-BR\",\n  \"ldhName\": \"a.dns.br\",\n  \"status\": [\"active\"],\n  \"ipAddresses\": {\n    \"v4\": [\"200.160.0.10\", \"200.219.148.10\"],\n    \"v6\": [\"2001:12ff::10\"]\n  },\n  \"port43\": \"whois.registro.br\"\n}"
+    let ns: Nameserver = parse_nameserver(json)?
+    assert ns.handle == .Some("NS1-NIC-BR")
+    assert ns.ldh_name == .Some("a.dns.br")
+    let .Some(ips) = ns.ip_addresses else {
+        assert false
+        return
+    }
+    assert ips.v4.len() == 2u64
+    assert ips.v6.len() == 1u64
+    assert !has_errors(validate_response(parse_response_str(json)?))
+}
+
+// ---------------------------------------------------------------------------
+// 6. Entity with Trailing objectClassName + asEventActor + networks + autnums
+// ---------------------------------------------------------------------------
+
+test "parse_entity_trailing_object_class_name" {
+    // Mirrors ARIN's real wire format where objectClassName is the LAST key
+    let json: str = "{\n  \"rdapConformance\": [\"nro_rdap_profile_0\", \"rdap_level_0\"],\n  \"handle\": \"ARIN-HOSTMASTER\",\n  \"vcardArray\": [\n    \"vcard\",\n    [\n      [\"version\", {}, \"text\", \"4.0\"],\n      [\"fn\", {}, \"text\", \"Registration Services Department\"],\n      [\"org\", {}, \"text\", \"ARIN\"],\n      [\"kind\", {}, \"text\", \"group\"],\n      [\"email\", {}, \"text\", \"hostmaster@arin.net\"],\n      [\"tel\", {\"type\": [\"work\", \"voice\"]}, \"text\", \"+1-703-227-0660\"]\n    ]\n  ],\n  \"roles\": [\"noc\", \"technical\"],\n  \"status\": [\"validated\"],\n  \"asEventActor\": [\n    {\"eventAction\": \"last changed\", \"eventDate\": \"2024-02-29T10:00:00Z\"}\n  ],\n  \"networks\": [\n    {\"objectClassName\": \"ip network\", \"handle\": \"NET-192-149-252-0\", \"startAddress\": \"192.149.252.0\", \"endAddress\": \"192.149.252.255\", \"ipVersion\": \"v4\"}\n  ],\n  \"autnums\": [\n    {\"objectClassName\": \"autnum\", \"handle\": \"AS10745\", \"startAutnum\": 10745, \"endAutnum\": 10745}\n  ],\n  \"port43\": \"whois.arin.net\",\n  \"objectClassName\": \"entity\"\n}"
+    let e: Entity = parse_entity(json)?
+    assert e.handle == .Some("ARIN-HOSTMASTER")
+    assert e.roles.len() == 2u64
+    assert e.as_event_actor.len() == 1u64
+    assert e.networks.len() == 1u64
+    assert e.autnums.len() == 1u64
+    let .Some(jc) = e.vcard else {
+        assert false
+        return
+    }
+    assert jc.fn_name() == .Some("Registration Services Department")
+    assert jc.email() == .Some("hostmaster@arin.net")
+    assert !has_errors(validate_response(parse_response_str(json)?))
+}
+
+// ---------------------------------------------------------------------------
+// 7. Search Results (Domain, Entity, Nameserver)
+// ---------------------------------------------------------------------------
+
+test "parse_search_results_all_three" {
+    let dom_sr: str = "{\n  \"rdapConformance\": [\"rdap_level_0\"],\n  \"domainSearchResults\": [\n    {\"objectClassName\": \"domain\", \"ldhName\": \"alpha.example\", \"status\": [\"active\"]},\n    {\"objectClassName\": \"domain\", \"ldhName\": \"beta.example\", \"status\": [\"active\"]}\n  ]\n}"
+    let r1: RdapResponse = parse_response_str(dom_sr)?
+    let .DomainSearchResults(dsr) = r1 else { assert false; return }
+    assert dsr.results.len() == 2u64
+    assert dsr.results[1u64].ldh_name == .Some("beta.example")
+
+    let ent_sr: str = "{\n  \"rdapConformance\": [\"rdap_level_0\"],\n  \"entitySearchResults\": [\n    {\"objectClassName\": \"entity\", \"handle\": \"E1\", \"roles\": [\"registrant\"]}\n  ]\n}"
+    let r2: RdapResponse = parse_response_str(ent_sr)?
+    let .EntitySearchResults(esr) = r2 else { assert false; return }
+    assert esr.results.len() == 1u64
+    assert esr.results[0u64].handle == .Some("E1")
+
+    let ns_sr: str = "{\n  \"rdapConformance\": [\"rdap_level_0\"],\n  \"nameserverSearchResults\": [\n    {\"objectClassName\": \"nameserver\", \"ldhName\": \"ns1.example\"}\n  ]\n}"
+    let r3: RdapResponse = parse_response_str(ns_sr)?
+    let .NameserverSearchResults(nsr) = r3 else { assert false; return }
+    assert nsr.results.len() == 1u64
+    assert nsr.results[0u64].ldh_name == .Some("ns1.example")
+}
+
+// ---------------------------------------------------------------------------
+// 8. ErrorResponse & Help
+// ---------------------------------------------------------------------------
+
+test "parse_error_response_and_help" {
+    let err_json: str = "{\n  \"rdapConformance\": [\"rdap_level_0\"],\n  \"lang\": \"en\",\n  \"errorCode\": 404,\n  \"title\": \"Not Found\",\n  \"description\": [\"The requested domain does not exist in this registry.\"],\n  \"notices\": [{\"title\": \"Terms\", \"description\": [\"RDAP terms apply.\"]}]\n}"
+    let r_err: RdapResponse = parse_response_str(err_json)?
+    let .ErrorResponse(er) = r_err else { assert false; return }
+    assert er.error_code == 404u16
+    assert !er.is_redirect()
+    assert er.lang == .Some("en")
+    assert er.title == .Some("Not Found")
+    assert er.description.len() == 1u64
+    assert !has_errors(validate_response(parse_response_str(err_json)?))
+
+    let redir_json: str = "{\"rdapConformance\":[\"rdap_level_0\"],\"errorCode\":\"307\",\"title\":\"Redirect\",\"description\":\"Follow link\"}"
+    let r_red: RdapResponse = parse_response_str(redir_json)?
+    let .ErrorResponse(er2) = r_red else { assert false; return }
+    assert er2.error_code == 307u16
+    assert er2.is_redirect()
+    assert er2.description.len() == 1u64
+    assert er2.description[0u64] == "Follow link"
+
+    let help_json: str = "{\n  \"rdapConformance\": [\"rdap_level_0\"],\n  \"notices\": [\n    {\n      \"title\": \"RDAP Help\",\n      \"description\": [\"Use /domain/{name}\", \"Use /ip/{addr}\"],\n      \"links\": [{\"value\": \"https://rdap.example/help\", \"rel\": \"self\", \"href\": \"https://rdap.example/help\"}]\n    }\n  ]\n}"
+    let r_help: RdapResponse = parse_response_str(help_json)?
+    let .Help(h) = r_help else { assert false; return }
+    assert h.notices.len() == 1u64
+    assert h.notices[0u64].description.len() == 2u64
+    assert !has_errors(validate_response(parse_response_str(help_json)?))
+}
+
+// ---------------------------------------------------------------------------
+// 9. Lenient Server Quirks & Null Optional Fields
+// ---------------------------------------------------------------------------
+
+test "parse_lenient_fields_and_nulls" {
+    let json: str = "{\n  \"rdapConformance\": [\"rdap_level_0\"],\n  \"objectClassName\": \"domain\",\n  \"handle\": 12345,\n  \"ldhName\": \"lenient.example\",\n  \"unicodeName\": null,\n  \"status\": \"active\",\n  \"links\": [{\"value\": \"https://ex/d\", \"rel\": \"self\", \"href\": \"https://ex/d\", \"hreflang\": \"en\"}],\n  \"secureDNS\": {\n    \"zoneSigned\": \"true\",\n    \"delegationSigned\": \"false\",\n    \"dsData\": [{\"keyTag\": \"42\", \"algorithm\": \"13\", \"digestType\": \"2\", \"digest\": \"ABCD\"}]\n  }\n}"
+    let d: Domain = parse_domain(json)?
+    assert d.handle == .Some("12345")
+    assert d.unicode_name is .None
+    assert d.status.len() == 1u64
+    assert d.status[0u64] == "active"
+    assert d.links[0u64].hreflang.len() == 1u64
+    assert d.links[0u64].hreflang[0u64] == "en"
+    let .Some(sd) = d.secure_dns else { assert false; return }
+    assert sd.zone_signed == .Some(true)
+    assert sd.delegation_signed == .Some(false)
+    assert sd.ds_data[0u64].key_tag == .Some(42u32)
+}
+
+// ---------------------------------------------------------------------------
+// 10. JSON Escapes, Unicode \uXXXX & UTF-16 Surrogate Pairs
+// ---------------------------------------------------------------------------
+
+test "parse_json_escapes_unicode_and_surrogates" {
+    let json: str = "{\"rdapConformance\":[\"rdap_level_0\"],\"objectClassName\":\"entity\",\"handle\":\"ESC-1\",\"vcardArray\":[\"vcard\",[[\"version\",{},\"text\",\"4.0\"],[\"fn\",{},\"text\",\"Caf\\u00e9 \\\"Nerd\\\" \\\\ \\uD83D\\uDE80\\nLine2\"]]]}"
+    let e: Entity = parse_entity(json)?
+    let .Some(jc) = e.vcard else { assert false; return }
+    assert jc.fn_name() == .Some("Café \"Nerd\" \\ 🚀\nLine2")
+
+    // Round-trip via RdapWriter preserves exact decoded string
+    let wire: Vec<u8> = write_response(.Entity(e))?
+    let e2: Entity = parse_entity(wire.view_of())?
+    let .Some(jc2) = e2.vcard else { assert false; return }
+    assert jc2.fn_name() == .Some("Café \"Nerd\" \\ 🚀\nLine2")
+}
+
+// ---------------------------------------------------------------------------
+// 11. RFC 9082 Query Path Parser, Builder, URL Joiner & Percent-Encoding
+// ---------------------------------------------------------------------------
+
+test "rfc9082_query_parse_and_build_all_types" {
+    let q1: RdapQuery = parse_query_path("/domain/example.com")?
+    assert q1 == .Domain { name: "example.com" }
+    assert format_query_path(q1) == "/domain/example.com"
+    assert build_query_url("https://rdap.verisign.com/com/v1/", .Domain { name: "example.com" }) == "https://rdap.verisign.com/com/v1/domain/example.com"
+
+    let q2: RdapQuery = parse_query_path("/ip/192.0.2.0/24")?
+    assert q2 == .Ip { address: "192.0.2.0", prefix_len: .Some(24u8) }
+    assert format_query_path(q2) == "/ip/192.0.2.0/24"
+
+    let q3: RdapQuery = parse_query_path("/ip/2001:db8::/32")?
+    assert q3 == .Ip { address: "2001:db8::", prefix_len: .Some(32u8) }
+    assert format_query_path(q3) == "/ip/2001:db8::/32"
+
+    let q4: RdapQuery = parse_query_path("/ip/8.8.8.8")?
+    assert q4 == .Ip { address: "8.8.8.8", prefix_len: .None }
+    assert format_query_path(q4) == "/ip/8.8.8.8"
+
+    let q5: RdapQuery = parse_query_path("/autnum/13335")?
+    assert q5 == .Autnum { number: 13335u32 }
+    assert format_query_path(q5) == "/autnum/13335"
+
+    let q6: RdapQuery = parse_query_path("/entity/ARIN%20HOSTMASTER")?
+    assert q6 == .Entity { handle: "ARIN HOSTMASTER" }
+    assert format_query_path(q6) == "/entity/ARIN%20HOSTMASTER"
+
+    let q7: RdapQuery = parse_query_path("/nameserver/ns1.example.net")?
+    assert q7 == .Nameserver { name: "ns1.example.net" }
+    assert format_query_path(q7) == "/nameserver/ns1.example.net"
+
+    let q8: RdapQuery = parse_query_path("/domains?name=ex*.com")?
+    assert q8 == .DomainSearch { param: .Name, pattern: "ex*.com" }
+    assert format_query_path(q8) == "/domains?name=ex*.com"
+
+    let q9: RdapQuery = parse_query_path("/domains?nsLdhName=ns1.*")?
+    assert q9 == .DomainSearch { param: .NsLdhName, pattern: "ns1.*" }
+
+    let q10: RdapQuery = parse_query_path("/domains?nsIp=192.0.2.1")?
+    assert q10 == .DomainSearch { param: .NsIp, pattern: "192.0.2.1" }
+
+    let q11: RdapQuery = parse_query_path("/nameservers?ip=2001:db8::1")?
+    assert q11 == .NameserverSearch { param: .Ip, pattern: "2001:db8::1" }
+    assert format_query_path(q11) == "/nameservers?ip=2001:db8::1"
+
+    let q12: RdapQuery = parse_query_path("/entities?fn=Joe%20User")?
+    assert q12 == .EntitySearch { param: .Fn, pattern: "Joe User" }
+    assert format_query_path(q12) == "/entities?fn=Joe%20User"
+
+    let q13: RdapQuery = parse_query_path("/entities?handle=REG-*")?
+    assert q13 == .EntitySearch { param: .Handle, pattern: "REG-*" }
+
+    let q14: RdapQuery = parse_query_path("/help")?
+    assert q14 == .Help
+    assert format_query_path(q14) == "/help"
+}
+
+test "rfc9082_query_errors" {
+    assert (try parse_query_path("")) is .Err(.InvalidQuery { .. })
+    assert (try parse_query_path("/")) is .Err(.InvalidQuery { .. })
+    assert (try parse_query_path("/unknown/foo")) is .Err(.InvalidQuery { .. })
+    assert (try parse_query_path("/ip/192.0.2.0/33")) is .Err(.InvalidQuery { .. })
+    assert (try parse_query_path("/ip/2001:db8::/129")) is .Err(.InvalidQuery { .. })
+    assert (try parse_query_path("/autnum/notanumber")) is .Err(.InvalidNumber { .. })
+    assert (try parse_query_path("/autnum/5000000000")) is .Err(.IntegerOverflow { .. })
+    assert (try parse_query_path("/entity/BAD%ZZ")) is .Err(.InvalidPercentEncoding { .. })
+    assert (try parse_query_path("/entity/BAD%2")) is .Err(.InvalidPercentEncoding { .. })
+    assert (try parse_query_path("/domains?bad=foo")) is .Err(.InvalidQuery { .. })
+    assert (try parse_query_path("/help/extra")) is .Err(.InvalidQuery { .. })
+}
+
+// ---------------------------------------------------------------------------
+// 12. RFC 3339 Date Validation
+// ---------------------------------------------------------------------------
+
+test "rfc3339_validator_edge_cases" {
+    assert is_valid_rfc3339("1995-08-14T04:00:00Z")
+    assert is_valid_rfc3339("2024-02-29T23:59:59.123456+02:30")
+    assert is_valid_rfc3339("2000-02-29T12:00:00-03:00")
+    assert is_valid_rfc3339("2026-12-31t23:59:60z")
+    assert !is_valid_rfc3339("2023-02-29T00:00:00Z")
+    assert !is_valid_rfc3339("1900-02-29T00:00:00Z")
+    assert !is_valid_rfc3339("2026-13-01T00:00:00Z")
+    assert !is_valid_rfc3339("2026-04-31T00:00:00Z")
+    assert !is_valid_rfc3339("2026-01-01T24:00:00Z")
+    assert !is_valid_rfc3339("2026-01-01T12:00:00")
+    assert !is_valid_rfc3339("2026-01-01T12:00:00+25:00")
+    assert !is_valid_rfc3339("2026-01-01T12:00:00.Z")
+}
+
+// ---------------------------------------------------------------------------
+// 13. RFC 9083 Conformance Validator Diagnostics
+// ---------------------------------------------------------------------------
+
+priv fn has_check_code(items: Vec<CheckItem>, code: CheckCode) -> bool {
+    let i: u64 = 0u64
+    while i < items.len() {
+        if items[i].code == code {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+test "validate_response_catches_rfc9083_violations" {
+    // Missing rdap_level_0, empty handle, bad eventDate, unregistered eventAction, link missing href/rel, broken secureDNS
+    let bad_domain: str = "{\n  \"rdapConformance\": [\"custom_ext\"],\n  \"objectClassName\": \"domain\",\n  \"handle\": \"   \",\n  \"events\": [\n    {\"eventAction\": \"custom action\", \"eventDate\": \"not-a-date\"},\n    {}\n  ],\n  \"links\": [{}],\n  \"secureDNS\": {\n    \"delegationSigned\": true,\n    \"dsData\": [{\"keyTag\": 100}]\n  },\n  \"entities\": [\n    {\n      \"objectClassName\": \"entity\",\n      \"vcardArray\": [\"vcard\", [[\"email\", {}, \"text\", \"a@b.c\"]]]\n    }\n  ]\n}"
+    let checks: Vec<CheckItem> = validate_response(parse_response_str(bad_domain)?)
+    assert has_errors(checks)
+    assert has_check_code(checks, .MissingRdapLevel0)
+    assert has_check_code(checks, .EmptyHandle)
+    assert has_check_code(checks, .MissingDomainName)
+    assert has_check_code(checks, .UnregisteredEventAction)
+    assert has_check_code(checks, .InvalidEventDateRfc3339)
+    assert has_check_code(checks, .MissingEventAction)
+    assert has_check_code(checks, .MissingEventDate)
+    assert has_check_code(checks, .LinkMissingHref)
+    assert has_check_code(checks, .LinkMissingRel)
+    assert has_check_code(checks, .DsDataMissingFields)
+    assert has_check_code(checks, .VCardMissingVersion)
+    assert has_check_code(checks, .VCardMissingFn)
+
+    // Autnum with startAutnum > endAutnum
+    let bad_as: str = "{\"objectClassName\":\"autnum\",\"startAutnum\":500,\"endAutnum\":100}"
+    let as_checks: Vec<CheckItem> = validate_response(parse_response_str(bad_as)?)
+    assert has_check_code(as_checks, .MissingRdapConformance)
+    assert has_check_code(as_checks, .InvalidAutnumRange)
+
+    // IpNetwork with invalid ipVersion and invalid CIDR0 prefix length
+    let bad_net: str = "{\"rdapConformance\":[\"rdap_level_0\"],\"objectClassName\":\"ip network\",\"ipVersion\":\"v9\",\"cidr0_cidrs\":[{\"v4prefix\":\"10.0.0.0\",\"length\":40}]}"
+    let net_checks: Vec<CheckItem> = validate_response(parse_response_str(bad_net)?)
+    assert has_check_code(net_checks, .InvalidIpVersion)
+    assert has_check_code(net_checks, .MissingIpAddressRange)
+    assert has_check_code(net_checks, .Cidr0InvalidPrefixLength)
+    assert has_check_code(net_checks, .Cidr0MissingConformance)
+
+    // ErrorResponse with invalid HTTP code
+    let bad_err: str = "{\"rdapConformance\":[\"rdap_level_0\"],\"errorCode\":999}"
+    let err_checks: Vec<CheckItem> = validate_response(parse_response_str(bad_err)?)
+    assert has_check_code(err_checks, .InvalidErrorCode)
+}
+
+// ---------------------------------------------------------------------------
+// 14. Canonical Writer Full Round-Trip Across All 10 Classes
+// ---------------------------------------------------------------------------
+
+test "writer_roundtrip_all_response_classes" {
+    let samples: Vec<str> = [
+        "{\"rdapConformance\":[\"rdap_level_0\"],\"objectClassName\":\"domain\",\"handle\":\"D1\",\"ldhName\":\"example.org\",\"status\":[\"active\"],\"secureDNS\":{\"zoneSigned\":true,\"delegationSigned\":true,\"dsData\":[{\"keyTag\":1234,\"algorithm\":13,\"digest\":\"AABBCC\",\"digestType\":2}]},\"nameservers\":[{\"objectClassName\":\"nameserver\",\"ldhName\":\"ns1.example.org\",\"ipAddresses\":{\"v4\":[\"192.0.2.1\"],\"v6\":[\"2001:db8::1\"]}}],\"events\":[{\"eventAction\":\"registration\",\"eventDate\":\"2020-01-01T00:00:00Z\"}]}",
+        "{\"rdapConformance\":[\"rdap_level_0\"],\"objectClassName\":\"entity\",\"handle\":\"E1\",\"roles\":[\"registrar\"],\"vcardArray\":[\"vcard\",[[\"version\",{},\"text\",\"4.0\"],[\"fn\",{},\"text\",\"Acme Registrar\"],[\"email\",{\"type\":\"work\"},\"text\",\"ops@acme.example\"]]]}",
+        "{\"rdapConformance\":[\"rdap_level_0\"],\"objectClassName\":\"nameserver\",\"handle\":\"NS1\",\"ldhName\":\"ns1.example.net\",\"ipAddresses\":{\"v4\":[\"198.51.100.1\"]}}",
+        "{\"rdapConformance\":[\"rdap_level_0\"],\"objectClassName\":\"autnum\",\"handle\":\"AS64512\",\"startAutnum\":64512,\"endAutnum\":64520,\"name\":\"PRIV-AS\",\"type\":\"DIRECT ALLOCATION\",\"country\":\"US\"}",
+        "{\"rdapConformance\":[\"rdap_level_0\",\"cidr0\"],\"objectClassName\":\"ip network\",\"handle\":\"NET-198-51-100-0\",\"startAddress\":\"198.51.100.0\",\"endAddress\":\"198.51.100.255\",\"ipVersion\":\"v4\",\"name\":\"TEST-NET-2\",\"cidr0_cidrs\":[{\"v4prefix\":\"198.51.100.0\",\"length\":24}]}",
+        "{\"rdapConformance\":[\"rdap_level_0\"],\"domainSearchResults\":[{\"objectClassName\":\"domain\",\"ldhName\":\"a.example\"}]}",
+        "{\"rdapConformance\":[\"rdap_level_0\"],\"entitySearchResults\":[{\"objectClassName\":\"entity\",\"handle\":\"E99\"}]}",
+        "{\"rdapConformance\":[\"rdap_level_0\"],\"nameserverSearchResults\":[{\"objectClassName\":\"nameserver\",\"ldhName\":\"ns9.example\"}]}",
+        "{\"rdapConformance\":[\"rdap_level_0\"],\"errorCode\":429,\"title\":\"Too Many Requests\",\"description\":[\"Rate limit exceeded\"]}",
+        "{\"rdapConformance\":[\"rdap_level_0\"],\"notices\":[{\"title\":\"Help\",\"description\":[\"Supported queries\"]}]}"
+    ]
+    assert samples.len() == 10u64
+    let i: u64 = 0u64
+    while i < samples.len() {
+        let r1: RdapResponse = parse_response_str(samples[i])?
+        let encoded: str = write_response_str(r1)?
+        let r2: RdapResponse = parse_response_str(encoded)?
+        assert r1 == r2
+        i += 1u64
+    }
+    assert i == 10u64
+}
+
+// ---------------------------------------------------------------------------
+// 15. Security, Depth Limit & Malformed JSON Tests
+// ---------------------------------------------------------------------------
+
+test "reject_malformed_json_and_utf8" {
+    assert (try parse_response([])) is .Err(.EmptyInput)
+    let bad_utf8: [u8; 2] = [0xFFu8, 0xFEu8]
+    assert (try parse_response(bad_utf8)) is .Err(.InvalidUtf8 { .. })
+    assert (try parse_response_str("{}")) is .Err(.UnknownResponseType { .. })
+    assert (try parse_response_str("[]")) is .Err(.UnexpectedToken { .. })
+    assert (try parse_response_str("{\"objectClassName\":\"bogus\"}")) is .Err(.UnknownObjectClass { .. })
+    assert (try parse_response_str("{\"objectClassName\":\"domain\"} trailing")) is .Err(.UnexpectedToken { .. })
+    assert (try parse_response_str("{\"objectClassName\":\"domain\",\"handle\":\"unterminated")) is .Err(.UnexpectedEof { .. })
+    // Unescaped control byte inside string
+    let ctrl_str: [u8; 32] = [
+        123u8, 34u8, 111u8, 98u8, 106u8, 101u8, 99u8, 116u8, 67u8, 108u8, 97u8, 115u8, 115u8, 78u8, 97u8, 109u8,
+        101u8, 34u8, 58u8, 34u8, 100u8, 111u8, 109u8, 97u8, 105u8, 110u8, 34u8, 44u8, 34u8, 1u8, 34u8, 125u8,
+    ]
+    assert (try parse_response(ctrl_str)) is .Err(.MalformedJson { .. })
+    // Lone high surrogate
+    assert (try parse_response_str("{\"objectClassName\":\"domain\",\"handle\":\"\\uD800\"}")) is .Err(.InvalidEscape { .. })
+    // Lone low surrogate
+    assert (try parse_response_str("{\"objectClassName\":\"domain\",\"handle\":\"\\uDC00\"}")) is .Err(.InvalidEscape { .. })
+    // Invalid escape letter
+    assert (try parse_response_str("{\"objectClassName\":\"domain\",\"handle\":\"\\x41\"}")) is .Err(.InvalidEscape { .. })
+    // Leading zero number
+    assert (try parse_response_str("{\"errorCode\":0404}")) is .Err(.InvalidNumber { .. })
+    // Overflow u16 errorCode
+    assert (try parse_response_str("{\"errorCode\":70000}")) is .Err(.IntegerOverflow { .. })
+    // Bad vcardArray tag
+    assert (try parse_response_str("{\"objectClassName\":\"entity\",\"vcardArray\":[\"notvcard\",[]]}")) is .Err(.InvalidVCard { .. })
+}
+
+test "reject_excessive_nesting_depth" {
+    // 40 nested arrays inside an unknown extension field exceeds MAX_DEPTH = 32
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("{\"objectClassName\":\"domain\",\"ext\":")
+    let i: u64 = 0u64
+    while i < 40u64 {
+        b.push_byte(91u8)
+        i += 1u64
+    }
+    while i > 0u64 {
+        b.push_byte(93u8)
+        i -= 1u64
+    }
+    b.push_byte(125u8)
+    assert (try parse_response(b.view_of())) is .Err(.DepthLimitExceeded { .. })
+    assert (try scan_rdap_summary(b.view_of())) is .Err(.DepthLimitExceeded { .. })
+}
+
+// ---------------------------------------------------------------------------
+// 16. RdapSummaryScanner Functional Verification Across Classes
+// ---------------------------------------------------------------------------
+
+test "summary_scanner_extracts_all_metrics" {
+    let scanner: RdapSummaryScanner = RdapSummaryScanner.new()
+    let dom_json: str = "{\n  \"rdapConformance\": [\"rdap_level_0\", \"icann_rdap_response_profile_1\"],\n  \"objectClassName\": \"domain\",\n  \"handle\": \"DOM-99\",\n  \"ldhName\": \"nerd.example.com\",\n  \"status\": [\"active\", \"client transfer prohibited\"],\n  \"events\": [{\"eventAction\": \"registration\", \"eventDate\": \"2020-01-01T00:00:00Z\"}],\n  \"links\": [{\"rel\": \"self\", \"href\": \"https://rdap.example/domain/nerd.example.com\"}],\n  \"nameservers\": [{\"objectClassName\": \"nameserver\", \"ldhName\": \"ns1.example.com\"}, {\"objectClassName\": \"nameserver\", \"ldhName\": \"ns2.example.com\"}],\n  \"secureDNS\": {\"zoneSigned\": true, \"delegationSigned\": true, \"dsData\": [{\"keyTag\": 1, \"algorithm\": 13, \"digestType\": 2, \"digest\": \"AA\"}], \"keyData\": [{\"flags\": 257, \"protocol\": 3, \"algorithm\": 13, \"publicKey\": \"BB\"}]},\n  \"entities\": [\n    {\"objectClassName\": \"entity\", \"handle\": \"REG-1\", \"roles\": [\"registrar\"], \"vcardArray\": [\"vcard\", [[\"version\", {}, \"text\", \"4.0\"], [\"fn\", {}, \"text\", \"Reg\"]]], \"entities\": [{\"objectClassName\": \"entity\", \"roles\": [\"abuse\"], \"vcardArray\": [\"vcard\", [[\"version\", {}, \"text\", \"4.0\"]]]}]}\n  ],\n  \"notices\": [{\"title\": \"T\", \"description\": [\"D\"]}]\n}"
+    let bs: [u8] = dom_json
+    let sum: RdapSummary = scanner.scan(bs)?
+    assert sum.object_class == .Domain
+    assert sum.has_rdap_level_0
+    assert sum.conformance_count == 2u64
+    assert sum.handle.eq_str(bs, "DOM-99")
+    assert sum.ldh_name.eq_str(bs, "nerd.example.com")
+    assert sum.status_count == 2u64
+    assert sum.event_count == 1u64
+    assert sum.link_count == 1u64
+    assert sum.nameserver_count == 2u64
+    assert sum.ds_data_count == 1u64
+    assert sum.key_data_count == 1u64
+    assert sum.zone_signed == .Some(true)
+    assert sum.delegation_signed == .Some(true)
+    assert sum.entity_count == 2u64
+    assert sum.role_count == 2u64
+    assert sum.vcard_count == 2u64
+    assert sum.notice_count == 1u64
+
+    let net_json: str = "{\"rdapConformance\":[\"rdap_level_0\",\"cidr0\"],\"objectClassName\":\"ip network\",\"handle\":\"NET-10\",\"startAddress\":\"10.0.0.0\",\"endAddress\":\"10.255.255.255\",\"ipVersion\":\"v4\",\"name\":\"RFC1918\",\"cidr0_cidrs\":[{\"v4prefix\":\"10.0.0.0\",\"length\":8}]}"
+    let nbs: [u8] = net_json
+    let nsum: RdapSummary = scan_rdap_summary(nbs)?
+    assert nsum.object_class == .IpNetwork
+    assert nsum.start_address.eq_str(nbs, "10.0.0.0")
+    assert nsum.end_address.eq_str(nbs, "10.255.255.255")
+    assert nsum.ip_version.eq_str(nbs, "v4")
+    assert nsum.name.eq_str(nbs, "RFC1918")
+    assert nsum.cidr0_count == 1u64
+
+    let as_json: str = "{\"rdapConformance\":[\"rdap_level_0\"],\"objectClassName\":\"autnum\",\"handle\":\"AS64500\",\"startAutnum\":64500,\"endAutnum\":64511}"
+    let asum: RdapSummary = scan_rdap_summary(as_json)?
+    assert asum.object_class == .Autnum
+    assert asum.start_autnum == .Some(64500u32)
+    assert asum.end_autnum == .Some(64511u32)
+
+    let err_json: str = "{\"rdapConformance\":[\"rdap_level_0\"],\"errorCode\":404,\"title\":\"Not Found\"}"
+    let esum: RdapSummary = scan_rdap_summary(err_json)?
+    assert esum.object_class == .ErrorResponse
+    assert esum.error_code == .Some(404u16)
+}
+
+// ---------------------------------------------------------------------------
+// 17. Escaped JSON Key Matching & Long Strings (>32 bytes SIMD path)
+// ---------------------------------------------------------------------------
+
+test "simd_long_strings_and_escaped_keys" {
+    let long_desc: str = "This is a realistic long RDAP notice description exceeding sixty-four bytes so that both the 32-byte and 16-byte SIMD string scanning paths execute cleanly."
+    let json: str = "{\"rdapConformance\":[\"rdap_level_0\"],\"object\\u0043lassName\":\"domain\",\"ldhName\":\"simd-test.example.com\",\"notices\":[{\"title\":\"Long Notice\",\"description\":[\"This is a realistic long RDAP notice description exceeding sixty-four bytes so that both the 32-byte and 16-byte SIMD string scanning paths execute cleanly.\"]}]}"
+    let d: Domain = parse_domain(json)?
+    assert d.ldh_name == .Some("simd-test.example.com")
+    assert d.notices.len() == 1u64
+    assert d.notices[0u64].description[0u64] == long_desc
+}
+
+// ---------------------------------------------------------------------------
+// 18. JCard Multi-Value & Multiple Addresses / Emails / Phones
+// ---------------------------------------------------------------------------
+
+test "jcard_multiple_contacts_and_structured_subarrays" {
+    let json: str = "{\n  \"rdapConformance\": [\"rdap_level_0\"],\n  \"objectClassName\": \"entity\",\n  \"handle\": \"MULTI-CONTACT\",\n  \"vcardArray\": [\n    \"vcard\",\n    [\n      [\"version\", {}, \"text\", \"4.0\"],\n      [\"fn\", {}, \"text\", \"Maria Silva\"],\n      [\"kind\", {}, \"text\", \"individual\"],\n      [\"title\", {}, \"text\", \"Network Architect\"],\n      [\"role\", {}, \"text\", \"DNS Operations\"],\n      [\"lang\", {\"pref\": \"1\"}, \"language-tag\", \"pt-BR\"],\n      [\"org\", {}, \"text\", \"NIC.br\"],\n      [\"org\", {}, \"text\", \"Registro.br\"],\n      [\"email\", {\"type\": \"work\", \"pref\": \"1\"}, \"text\", \"maria@nic.br\"],\n      [\"email\", {\"type\": \"home\"}, \"text\", \"maria.alt@example.org\"],\n      [\"tel\", {\"type\": [\"work\", \"voice\"]}, \"uri\", \"tel:+55-11-5509-3500\"],\n      [\"tel\", {\"type\": \"fax\"}, \"uri\", \"tel:+55-11-5509-3501\"],\n      [\"adr\", {\"type\": \"work\", \"cc\": \"BR\"}, \"text\", [\"\", \"\", [\"Av. das Nações Unidas, 11541\", \"7º andar\"], \"São Paulo\", \"SP\", \"04578-000\", \"Brasil\"]],\n      [\"url\", {}, \"uri\", \"https://registro.br\"],\n      [\"contact-uri\", {}, \"uri\", \"https://registro.br/contato\"]\n    ]\n  ]\n}"
+    let e: Entity = parse_entity(json)?
+    let .Some(jc) = e.vcard else { assert false; return }
+    assert jc.has_contact_data()
+    assert jc.fn_name() == .Some("Maria Silva")
+    assert jc.title() == .Some("Network Architect")
+    assert jc.role() == .Some("DNS Operations")
+    assert jc.lang() == .Some("pt-BR")
+    assert jc.url() == .Some("https://registro.br")
+    assert jc.orgs().len() == 2u64
+    assert jc.emails().len() == 2u64
+    assert jc.tels().len() == 2u64
+    assert jc.contact_uris().len() == 1u64
+    let adrs: Vec<PostalAddress> = jc.adrs()
+    assert adrs.len() == 1u64
+    assert adrs[0u64].street == "Av. das Nações Unidas, 11541,7º andar"
+    assert adrs[0u64].locality == "São Paulo"
+    assert adrs[0u64].region_name == "SP"
+    assert adrs[0u64].postal_code == "04578-000"
+    assert adrs[0u64].country_code == .Some("BR")
+}
+
+// ---------------------------------------------------------------------------
+// 19. JCard Programmatic Construction & Serialization
+// ---------------------------------------------------------------------------
+
+test "jcard_builder_and_writer_roundtrip" {
+    let jc: JCard = JCard.v4()
+    jc.push(JCardProperty.text("fn", "Cloudflare Abuse"))
+    jc.push(JCardProperty.text("kind", "group"))
+    jc.push(JCardProperty.text("email", "abuse@cloudflare.com"))
+    let tel_params: Vec<JCardParam> = []
+    let types: Vec<str> = ["work", "voice"]
+    tel_params.push(JCardParam.many("type", move types))
+    tel_params.push(JCardParam.single("pref", "1"))
+    jc.push(JCardProperty.uri("tel", move tel_params, "tel:+1-888-993-5273"))
+
+    let e: Entity = Entity.new()
+    e.rdap_conformance.push(RDAP_LEVEL_0.clone())
+    e.handle = .Some("CF-ABUSE")
+    e.roles.push("abuse")
+    e.vcard = .Some(jc)
+
+    let wire: str = write_response_str(.Entity(e))?
+    let parsed: Entity = parse_entity(wire)?
+    let .Some(jc2) = parsed.vcard else { assert false; return }
+    assert jc2.version() == .Some("4.0")
+    assert jc2.fn_name() == .Some("Cloudflare Abuse")
+    assert jc2.email() == .Some("abuse@cloudflare.com")
+    assert jc2.tel() == .Some("tel:+1-888-993-5273")
+    assert !has_errors(validate_response(.Entity(parsed)))
+}
+
+// ---------------------------------------------------------------------------
+// 20. ByteSpan & Helper Functions
+// ---------------------------------------------------------------------------
+
+test "bytespan_and_ascii_helpers" {
+    let src: [u8] = "Hello, RDAP!"
+    let sp: ByteSpan = ByteSpan.new(7u64, 11u64)
+    assert sp.len() == 4u64
+    assert !sp.is_empty()
+    assert sp.eq_str(src, "RDAP")
+    assert sp.eq_ignore_ascii_case_str(src, "rdap")
+    assert !sp.eq_str(src, "rdap")
+    assert bytes_eq(sp.slice(src), "RDAP")
+    assert bytes_eq_ignore_ascii_case("RdAp", "rDaP")
+    assert is_blank_str("  \t\r\n ")
+    assert !is_blank_str(" a ")
+    assert parse_u64_ascii("4294967295", 0u64)? == 4294967295u64
+    assert (try parse_u64_ascii("99999999999999999999999", 0u64)) is .Err(.IntegerOverflow { .. })
+}
+
+// ---------------------------------------------------------------------------
+// 21. RdapWriter Buffer Reuse & Control Character Escaping
+// ---------------------------------------------------------------------------
+
+test "writer_reuse_and_control_char_escaping" {
+    let w: RdapWriter = RdapWriter.with_capacity(256u64)
+    let err1: ErrorResponse = ErrorResponse {
+        rdap_conformance: [RDAP_LEVEL_0.clone()],
+        notices: [],
+        lang: .None,
+        error_code: 400u16,
+        title: .Some("Bad\tInput\r\n\"Quote\"\\Slash"),
+        description: ["Line\nTwo"],
+    }
+    w.write_response(.ErrorResponse(err1))?
+    let first_json: str = std.text.from_utf8_slice(w.buf.view_of()) catch {
+        std.Malformed { .. } => { assert false; return },
+    }
+    let parsed1: RdapResponse = parse_response_str(first_json)?
+    let .ErrorResponse(pe1) = parsed1 else { assert false; return }
+    assert pe1.title == .Some("Bad\tInput\r\n\"Quote\"\\Slash")
+    assert pe1.description[0u64] == "Line\nTwo"
+
+    w.clear()
+    let help: Help = Help { rdap_conformance: [RDAP_LEVEL_0.clone()], notices: [], lang: .Some("pt-BR") }
+    w.write_response(.Help(help))?
+    let second_json: str = w.into_str()?
+    let parsed2: RdapResponse = parse_response_str(second_json)?
+    assert parsed2.object_class() == .Help
+}
+
+// ---------------------------------------------------------------------------
+// 22. Percent-Encoding Edge Cases
+// ---------------------------------------------------------------------------
+
+test "percent_encoding_unicode_and_reserved_chars" {
+    let orig: str = "João da Silva / A&B?c=1#2"
+    let enc: str = percent_encode(orig)
+    assert enc == "Jo%C3%A3o%20da%20Silva%20%2F%20A%26B%3Fc%3D1%232"
+    assert percent_decode(enc)? == orig
+    assert percent_decode("plain-unreserved_123.~")? == "plain-unreserved_123.~"
+}
+
+// ---------------------------------------------------------------------------
+// 23. Embedded Entities Depth & Reverse DNS Domain
+// ---------------------------------------------------------------------------
+
+test "nested_entities_three_levels_deep" {
+    let json: str = "{\n  \"rdapConformance\": [\"rdap_level_0\"],\n  \"objectClassName\": \"domain\",\n  \"ldhName\": \"deep.example.com\",\n  \"entities\": [\n    {\n      \"objectClassName\": \"entity\",\n      \"handle\": \"L1\",\n      \"roles\": [\"registrar\"],\n      \"entities\": [\n        {\n          \"objectClassName\": \"entity\",\n          \"handle\": \"L2\",\n          \"roles\": [\"abuse\"],\n          \"entities\": [\n            {\n              \"objectClassName\": \"entity\",\n              \"handle\": \"L3\",\n              \"roles\": [\"technical\"],\n              \"vcardArray\": [\"vcard\", [[\"version\", {}, \"text\", \"4.0\"], [\"fn\", {}, \"text\", \"Deep Tech\"]]]\n            }\n          ]\n        }\n      ]\n    }\n  ]\n}"
+    let d: Domain = parse_domain(json)?
+    assert d.entities[0u64].handle == .Some("L1")
+    assert d.entities[0u64].entities[0u64].handle == .Some("L2")
+    assert d.entities[0u64].entities[0u64].entities[0u64].handle == .Some("L3")
+    let .Some(jc) = d.entities[0u64].entities[0u64].entities[0u64].vcard else { assert false; return }
+    assert jc.fn_name() == .Some("Deep Tech")
+
+    let sum: RdapSummary = scan_rdap_summary(json)?
+    assert sum.entity_count == 3u64
+    assert sum.role_count == 3u64
+    assert sum.vcard_count == 1u64
+}
+
+// ---------------------------------------------------------------------------
+// 24. Empty Arrays & Minimal Valid Objects
+// ---------------------------------------------------------------------------
+
+test "parse_empty_arrays_and_minimal_objects" {
+    let json: str = "{\n  \"rdapConformance\": [\"rdap_level_0\"],\n  \"objectClassName\": \"domain\",\n  \"ldhName\": \"minimal.example\",\n  \"status\": [],\n  \"events\": [],\n  \"links\": [],\n  \"entities\": [],\n  \"nameservers\": [],\n  \"remarks\": [],\n  \"notices\": [],\n  \"variants\": [],\n  \"publicIds\": [],\n  \"secureDNS\": {\"dsData\": [], \"keyData\": []}\n}"
+    let d: Domain = parse_domain(json)?
+    assert d.ldh_name == .Some("minimal.example")
+    assert d.status.is_empty()
+    assert d.events.is_empty()
+    assert d.nameservers.is_empty()
+    assert d.entities.is_empty()
+    let .Some(sd) = d.secure_dns else { assert false; return }
+    assert sd.ds_data.is_empty()
+    assert sd.key_data.is_empty()
+}
+
+// ---------------------------------------------------------------------------
+// 25. Strict Typed Helpers Reject Mismatched Object Classes
+// ---------------------------------------------------------------------------
+
+test "typed_parse_helpers_reject_wrong_class" {
+    let autnum_json: str = "{\"rdapConformance\":[\"rdap_level_0\"],\"objectClassName\":\"autnum\",\"startAutnum\":1,\"endAutnum\":1}"
+    assert (try parse_domain(autnum_json)) is .Err(.WrongJsonType { .. })
+    assert (try parse_entity(autnum_json)) is .Err(.WrongJsonType { .. })
+    assert (try parse_nameserver(autnum_json)) is .Err(.WrongJsonType { .. })
+    assert (try parse_ip_network(autnum_json)) is .Err(.WrongJsonType { .. })
+    let a: Autnum = parse_autnum(autnum_json)?
+    assert a.start_autnum == .Some(1u32)
+}

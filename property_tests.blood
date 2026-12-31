@@ -1,0 +1,301 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs for `RdapSummaryScanner`,
+/// `scan_rdap_summary`, and `is_valid_rfc3339_bytes`, plus `std.Tape` property
+/// round-trip tests and zero-trap fuzzing across `parse_response`,
+/// `scan_rdap_summary`, and `parse_query_path`.
+namespace rdap_wire
+
+// ---------------------------------------------------------------------------
+// 1. @budget(max_heap_allocs: 0) Zero-Allocation Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn budget_scan_summary(src: [u8]) -> u64 fails { RdapError } {
+    let scanner: RdapSummaryScanner = RdapSummaryScanner.new()
+    let s: RdapSummary = scanner.scan(src)?
+    let acc: u64 = s.conformance_count * 1000u64
+        + s.status_count * 100u64
+        + s.event_count * 31u64
+        + s.link_count * 17u64
+        + s.notice_count * 13u64
+        + s.remark_count * 11u64
+        + s.entity_count * 7u64
+        + s.role_count * 5u64
+        + s.nameserver_count * 3u64
+        + s.ds_data_count * 19u64
+        + s.key_data_count * 23u64
+        + s.cidr0_count * 29u64
+        + s.vcard_count * 37u64
+        + s.search_result_count * 41u64
+        + s.handle.len()
+        + s.ldh_name.len()
+        + s.name.len()
+        + s.start_address.len()
+        + s.end_address.len()
+        + s.ip_version.len()
+    if s.has_rdap_level_0 {
+        acc += 1u64
+    }
+    if s.start_autnum is .Some(v) {
+        acc += v.to_u64()
+    }
+    if s.end_autnum is .Some(v) {
+        acc += v.to_u64()
+    }
+    if s.error_code is .Some(v) {
+        acc += v.to_u64()
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_validate_rfc3339_batch() -> u64 {
+    let ok: u64 = 0u64
+    if is_valid_rfc3339_bytes("1995-08-14T04:00:00Z") { ok += 1u64 }
+    if is_valid_rfc3339_bytes("2024-02-29T23:59:59.999999-03:00") { ok += 1u64 }
+    if is_valid_rfc3339_bytes("2026-12-31T12:34:56+00:00") { ok += 1u64 }
+    if !is_valid_rfc3339_bytes("2025-02-29T00:00:00Z") { ok += 1u64 }
+    if !is_valid_rfc3339_bytes("invalid-timestamp") { ok += 1u64 }
+    ok
+}
+
+test "budget_zero_alloc_summary_domain_ip_autnum_entity_error_help" {
+    let domain_doc: [u8] = "{\"rdapConformance\":[\"rdap_level_0\",\"icann_rdap_response_profile_1\"],\"objectClassName\":\"domain\",\"handle\":\"D-100\",\"ldhName\":\"budget.example.com\",\"status\":[\"active\",\"client transfer prohibited\"],\"events\":[{\"eventAction\":\"registration\",\"eventDate\":\"2020-01-01T00:00:00Z\"},{\"eventAction\":\"expiration\",\"eventDate\":\"2030-01-01T00:00:00Z\"}],\"links\":[{\"value\":\"https://rdap.example/domain/budget.example.com\",\"rel\":\"self\",\"href\":\"https://rdap.example/domain/budget.example.com\",\"type\":\"application/rdap+json\"}],\"nameservers\":[{\"objectClassName\":\"nameserver\",\"ldhName\":\"ns1.example.com\",\"ipAddresses\":{\"v4\":[\"192.0.2.1\"],\"v6\":[\"2001:db8::1\"]}},{\"objectClassName\":\"nameserver\",\"ldhName\":\"ns2.example.com\"}],\"secureDNS\":{\"zoneSigned\":true,\"delegationSigned\":true,\"maxSigLife\":604800,\"dsData\":[{\"keyTag\":2371,\"algorithm\":13,\"digestType\":2,\"digest\":\"1F987CC6583E92DF0890718C42\"}],\"keyData\":[{\"flags\":257,\"protocol\":3,\"algorithm\":13,\"publicKey\":\"AAAA\"}]},\"entities\":[{\"objectClassName\":\"entity\",\"handle\":\"REG-1\",\"roles\":[\"registrar\"],\"vcardArray\":[\"vcard\",[[\"version\",{},\"text\",\"4.0\"],[\"fn\",{},\"text\",\"Zero Alloc Registrar\"],[\"email\",{},\"text\",\"noc@example.com\"]]],\"entities\":[{\"objectClassName\":\"entity\",\"roles\":[\"abuse\"],\"vcardArray\":[\"vcard\",[[\"version\",{},\"text\",\"4.0\"],[\"fn\",{},\"text\",\"Abuse\"]]]}]}],\"notices\":[{\"title\":\"Terms\",\"description\":[\"Terms of Service\"]}]}"
+    assert budget_scan_summary(domain_doc)? > 0u64
+
+    let ip_doc: [u8] = "{\"rdapConformance\":[\"rdap_level_0\",\"cidr0\"],\"objectClassName\":\"ip network\",\"handle\":\"NET-192-0-2-0\",\"startAddress\":\"192.0.2.0\",\"endAddress\":\"192.0.2.255\",\"ipVersion\":\"v4\",\"name\":\"TEST-NET-1\",\"cidr0_cidrs\":[{\"v4prefix\":\"192.0.2.0\",\"length\":24}],\"status\":[\"active\"]}"
+    assert budget_scan_summary(ip_doc)? > 0u64
+
+    let as_doc: [u8] = "{\"rdapConformance\":[\"rdap_level_0\"],\"objectClassName\":\"autnum\",\"handle\":\"AS13335\",\"startAutnum\":13335,\"endAutnum\":13335,\"name\":\"CLOUDFLARENET\",\"country\":\"US\"}"
+    assert budget_scan_summary(as_doc)? > 0u64
+
+    let err_doc: [u8] = "{\"rdapConformance\":[\"rdap_level_0\"],\"errorCode\":404,\"title\":\"Not Found\",\"description\":[\"No match\"]}"
+    assert budget_scan_summary(err_doc)? > 0u64
+
+    let help_doc: [u8] = "{\"rdapConformance\":[\"rdap_level_0\"],\"notices\":[{\"title\":\"Help\",\"description\":[\"Usage\"]}]}"
+    assert budget_scan_summary(help_doc)? > 0u64
+
+    assert budget_validate_rfc3339_batch() == 5u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. std.Tape Generators & Round-Trip Property Tests
+// ---------------------------------------------------------------------------
+
+priv fn draw_label(mut t: std.Tape, max_extra: u64) -> str {
+    let n: u64 = 2u64 + t.pick(max_extra)
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let p: u64 = t.pick(36u64)
+        let ch: u8 = if p < 26u64 { (97u64 + p).to_u8() } else { (48u64 + (p - 26u64)).to_u8() }
+        b.push_byte(ch)
+        i += 1u64
+    }
+    b.into_str_lossy()
+}
+
+priv fn draw_text_with_escapes(mut t: std.Tape, max_len: u64) -> str {
+    let n: u64 = 1u64 + t.pick(max_len)
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let p: u64 = t.pick(32u64)
+        let ch: u8 = if p < 20u64 {
+            (97u64 + p).to_u8()
+        } else if p < 25u64 {
+            (48u64 + (p - 20u64)).to_u8()
+        } else if p == 25u64 {
+            32u8
+        } else if p == 26u64 {
+            34u8
+        } else if p == 27u64 {
+            92u8
+        } else if p == 28u64 {
+            10u8
+        } else if p == 29u64 {
+            9u8
+        } else if p == 30u64 {
+            45u8
+        } else {
+            46u8
+        }
+        b.push_byte(ch)
+        i += 1u64
+    }
+    b.into_str_lossy()
+}
+
+priv fn draw_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(t.pick(256u64).to_u8())
+        i += 1u64
+    }
+    out
+}
+
+test "prop_domain_write_parse_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let d: Domain = Domain.new()
+    d.rdap_conformance.push(RDAP_LEVEL_0.clone())
+    let lbl: str = draw_label(mut t, 8u64)
+    d.handle = .Some("H-$lbl")
+    d.ldh_name = .Some("$lbl.example.com")
+    d.status.push("active")
+    if t.pick(2u64) == 1u64 {
+        d.status.push("client transfer prohibited")
+    }
+    d.events.push(Event.basic("registration", "2024-02-29T12:00:00Z"))
+    d.links.push(Link.basic("https://rdap.example/domain/$lbl.example.com", "self", "https://rdap.example/domain/$lbl.example.com", .Some(RDAP_MEDIA_TYPE.clone())))
+
+    let ns_count: u64 = t.pick(3u64)
+    let ni: u64 = 0u64
+    while ni < ns_count {
+        let ns: Nameserver = Nameserver.new()
+        ns.ldh_name = .Some("ns$ni.$lbl.example.com")
+        let ips: IpAddresses = IpAddresses.new()
+        ips.v4.push("192.0.2.${ni + 1u64}")
+        ns.ip_addresses = .Some(ips)
+        d.nameservers.push(move ns)
+        ni += 1u64
+    }
+
+    if t.pick(2u64) == 1u64 {
+        let sd: SecureDns = SecureDns.new()
+        sd.zone_signed = .Some(true)
+        sd.delegation_signed = .Some(true)
+        sd.ds_data.push(DsData {
+            key_tag: .Some(t.pick(65535u64).to_u32()),
+            algorithm: .Some(13u8),
+            digest: .Some("0123456789ABCDEF"),
+            digest_type: .Some(2u8),
+            links: [],
+            events: [],
+        })
+        d.secure_dns = .Some(sd)
+    }
+
+    let ent: Entity = Entity.new()
+    ent.handle = .Some("ENT-$lbl")
+    ent.roles.push("registrar")
+    let jc: JCard = JCard.v4()
+    jc.push(JCardProperty.text("fn", draw_text_with_escapes(mut t, 20u64)))
+    jc.push(JCardProperty.text("email", "$lbl@example.com"))
+    ent.vcard = .Some(jc)
+    d.entities.push(move ent)
+
+    let wire: Vec<u8> = write_response(.Domain(d))?
+    let reparsed: RdapResponse = parse_response(wire.view_of())?
+    let wire2: Vec<u8> = write_response(reparsed)?
+    assert bytes_eq(wire.view_of(), wire2.view_of())
+
+    let sum: RdapSummary = scan_rdap_summary(wire.view_of())?
+    assert sum.object_class == .Domain
+    assert sum.has_rdap_level_0
+    assert sum.nameserver_count == ns_count
+    assert sum.entity_count == 1u64
+}
+
+test "prop_ip_network_and_autnum_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    if t.pick(2u64) == 0u64 {
+        let net: IpNetwork = IpNetwork.new()
+        net.rdap_conformance.push(RDAP_LEVEL_0.clone())
+        net.rdap_conformance.push(RDAP_EXT_CIDR0.clone())
+        let oct: u64 = t.pick(250u64)
+        let plen: u8 = (8u64 + t.pick(25u64)).to_u8()
+        net.handle = .Some("NET-10-$oct-0-0")
+        net.start_address = .Some("10.$oct.0.0")
+        net.end_address = .Some("10.$oct.255.255")
+        net.ip_version = .Some("v4")
+        net.name = .Some(draw_label(mut t, 10u64))
+        net.country = .Some("BR")
+        net.cidr0_cidrs.push(Cidr0Cidr { kind: .V4, prefix: "10.$oct.0.0", length: .Some(plen) })
+        let wire: Vec<u8> = write_response(.IpNetwork(net))?
+        let r2: RdapResponse = parse_response(wire.view_of())?
+        assert !has_errors(validate_response(r2))
+        let sum: RdapSummary = scan_rdap_summary(wire.view_of())?
+        assert sum.object_class == .IpNetwork
+        assert sum.cidr0_count == 1u64
+    } else {
+        let a: Autnum = Autnum.new()
+        a.rdap_conformance.push(RDAP_LEVEL_0.clone())
+        let s: u32 = (1u64 + t.pick(400000u64)).to_u32()
+        let e: u32 = s + t.pick(64u64).to_u32()
+        a.handle = .Some("AS$s")
+        a.start_autnum = .Some(s)
+        a.end_autnum = .Some(e)
+        a.name = .Some(draw_label(mut t, 10u64))
+        let wire: Vec<u8> = write_response(.Autnum(a))?
+        let r2: RdapResponse = parse_response(wire.view_of())?
+        assert !has_errors(validate_response(r2))
+        let sum: RdapSummary = scan_rdap_summary(wire.view_of())?
+        assert sum.object_class == .Autnum
+        assert sum.start_autnum == .Some(s)
+        assert sum.end_autnum == .Some(e)
+    }
+}
+
+test "prop_query_path_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let kind: u64 = t.pick(8u64)
+    let lbl: str = draw_label(mut t, 10u64)
+    let q: RdapQuery = if kind == 0u64 {
+        .Domain { name: "$lbl.example" }
+    } else if kind == 1u64 {
+        .Ip { address: "192.0.2.${t.pick(255u64)}", prefix_len: .Some(t.pick(33u64).to_u8()) }
+    } else if kind == 2u64 {
+        .Ip { address: "2001:db8::${t.pick(255u64)}", prefix_len: .Some(t.pick(129u64).to_u8()) }
+    } else if kind == 3u64 {
+        .Autnum { number: t.pick(4000000u64).to_u32() }
+    } else if kind == 4u64 {
+        .Entity { handle: "$lbl ${draw_label(mut t, 5u64)}" }
+    } else if kind == 5u64 {
+        .Nameserver { name: "ns1.$lbl.net" }
+    } else if kind == 6u64 {
+        .DomainSearch { param: .Name, pattern: "$lbl*.com" }
+    } else {
+        .EntitySearch { param: .Fn, pattern: "$lbl *" }
+    }
+    let formatted: str = format_query_path(q)
+    let reparsed: RdapQuery = parse_query_path(formatted)?
+    assert format_query_path(reparsed) == formatted
+}
+
+// ---------------------------------------------------------------------------
+// 3. Zero-Trap Fuzzing over Arbitrary Random Bytes
+// ---------------------------------------------------------------------------
+
+test "fuzz_parse_summary_and_query_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let raw: Vec<u8> = draw_bytes(mut t, 160u64)
+    let r1 = try parse_response(raw.view_of())
+    let r2 = try scan_rdap_summary(raw.view_of())
+    let as_str: str = std.text.from_utf8_lossy(raw.view_of())
+    let r3 = try parse_query_path(as_str)
+    let dt_ok: bool = is_valid_rfc3339(as_str)
+    assert (r1.is_ok() || r1.is_err())
+    assert (r2.is_ok() || r2.is_err())
+    assert (r3.is_ok() || r3.is_err())
+    assert (dt_ok || !dt_ok)
+}
+
+test "fuzz_json_like_mutated_inputs_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let n: u64 = 4u64 + t.pick(96u64)
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let alphabet: [u8] = "{}[]:,\"\\0123456789-truefalsn \n\t\"objectClassName\"domainentity"
+    let alen: u64 = alphabet.len()
+    let i: u64 = 0u64
+    while i < n {
+        b.push_byte(alphabet[t.pick(alen)])
+        i += 1u64
+    }
+    let r1 = try parse_response(b.view_of())
+    let r2 = try scan_rdap_summary(b.view_of())
+    assert (r1.is_ok() || r1.is_err())
+    assert (r2.is_ok() || r2.is_err())
+}

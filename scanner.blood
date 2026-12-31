@@ -1,0 +1,694 @@
+/// High-performance, zero-dependency, SIMD-accelerated streaming JSON scanner
+/// over UTF-8 `[u8]` slices tailored for RFC 9083 RDAP wire parsing.
+///
+/// Uses `std.bytes.find_byte2(src, pos, end, '"', '\\')` SIMD scanning to find
+/// string boundaries without copying or allocating an intermediate `JsonValue`
+/// DOM. All key matching and unknown-value skipping operate at zero heap
+/// allocations with strict `MAX_DEPTH` (`32`) protection against deeply nested
+/// or malformed inputs.
+namespace rdap_wire
+
+/// Streaming byte cursor over a UTF-8 JSON buffer.
+@derive(Copy, Eq, Show)
+pub struct JsonScanner {
+    pub pos: u64
+}
+
+/// Zero-copy raw JSON string span (content between quotes) plus escape flag.
+@derive(Copy, Eq, Show)
+pub struct RawStrSpan {
+    /// Byte span `[start, end)` inside the quotes (not including `"`).
+    pub span: ByteSpan
+    /// True if any backslash escape sequence appeared inside the string.
+    pub has_escape: bool
+}
+
+/// True if `b` is RFC 8259 JSON whitespace (` `, `\t`, `\r`, `\n`).
+@inline(always)
+pub fn is_json_ws(b: u8) -> bool {
+    b <= 32u8 && (b == 32u8 || b == 10u8 || b == 13u8 || b == 9u8)
+}
+
+/// Advance cursor past any RFC 8259 whitespace.
+@inline(always)
+pub fn skip_ws(src: [u8], mut cur: JsonScanner) {
+    let n: u64 = src.len()
+    let p: u64 = cur.pos
+    while p < n && is_json_ws(src[p]) {
+        p += 1u64
+    }
+    cur.pos = p
+}
+
+/// Peek the next non-whitespace byte without advancing past it, or fail `.UnexpectedEof`.
+@inline(always)
+pub fn peek_byte(src: [u8], mut cur: JsonScanner) -> u8 fails { RdapError } {
+    skip_ws(src, mut cur)
+    if cur.pos >= src.len() {
+        fail .UnexpectedEof { at: cur.pos }
+    }
+    src[cur.pos]
+}
+
+/// Expect and consume a single ASCII byte `want` after skipping whitespace.
+@inline(always)
+pub fn expect_byte(src: [u8], mut cur: JsonScanner, want: u8) fails { RdapError } {
+    skip_ws(src, mut cur)
+    if cur.pos >= src.len() {
+        fail .UnexpectedEof { at: cur.pos }
+    }
+    if src[cur.pos] != want {
+        fail .UnexpectedToken { at: cur.pos }
+    }
+    cur.pos += 1u64
+}
+
+/// Validate that `src` is valid UTF-8 (SIMD via `std.bytes.validate_utf8`) and non-empty.
+pub fn validate_json_utf8(src: [u8]) fails { RdapError } {
+    if src.len() == 0u64 {
+        fail .EmptyInput
+    }
+    std.bytes.validate_utf8(src) catch {
+        std.Malformed { .. } => fail .InvalidUtf8 { at: 0u64 },
+    }
+}
+
+/// Parse 4 hex digits of a `\uXXXX` escape at `at`, returning the 16-bit code unit.
+@inline(always)
+priv fn parse_u16_hex4(src: [u8], at: u64) -> u32 fails { RdapError } {
+    if at + 4u64 > src.len() {
+        fail .UnexpectedEof { at }
+    }
+    let h0: u32 = (decode_hex_nibble(src[at], at)?).to_u32()
+    let h1: u32 = (decode_hex_nibble(src[at + 1u64], at + 1u64)?).to_u32()
+    let h2: u32 = (decode_hex_nibble(src[at + 2u64], at + 2u64)?).to_u32()
+    let h3: u32 = (decode_hex_nibble(src[at + 3u64], at + 3u64)?).to_u32()
+    (h0 << 12u32) | (h1 << 8u32) | (h2 << 4u32) | h3
+}
+
+/// Single-pass SIMD scan for the first byte in `src[from..to]` that is `"` (`34`),
+/// `\` (`92`), or an unescaped JSON control byte (`< 32`). Returns `to` if none found.
+@inline(always)
+@overflow(wrap)
+pub fn find_json_str_special(src: [u8], from: u64, to: u64) -> u64 {
+    let i: u64 = from
+    while to > i && to - i >= 32u64 {
+        let v: simd<u8, 32> = std.simd.u8x32.load(src, i)
+        let m: u32 = ((v < 32u8) | (v == 34u8) | (v == 92u8)).bitmask()
+        if m != 0u32 {
+            return i + m.trailing_zeros().to_u64()
+        }
+        i += 32u64
+    }
+    if to > i && to - i >= 16u64 {
+        let v16: simd<u8, 16> = std.simd.u8x16.load(src, i)
+        let m16: u32 = ((v16 < 32u8) | (v16 == 34u8) | (v16 == 92u8)).bitmask()
+        if m16 != 0u32 {
+            return i + m16.trailing_zeros().to_u64()
+        }
+        i += 16u64
+    }
+    while i < to {
+        let c: u8 = src[i]
+        if c < 32u8 || c == 34u8 || c == 92u8 {
+            return i
+        }
+        i += 1u64
+    }
+    to
+}
+
+/// Scan a JSON string literal starting at `"` using single-pass SIMD scanning.
+/// Validates escapes, UTF-16 surrogate pairs, and rejects unescaped control chars `< 0x20`.
+/// Zero heap allocations.
+pub fn scan_string_raw(src: [u8], mut cur: JsonScanner) -> RawStrSpan fails { RdapError } {
+    skip_ws(src, mut cur)
+    let n: u64 = src.len()
+    if cur.pos >= n {
+        fail .UnexpectedEof { at: cur.pos }
+    }
+    if src[cur.pos] != 34u8 {
+        fail .WrongJsonType { at: cur.pos }
+    }
+    let start: u64 = cur.pos + 1u64
+    let i: u64 = start
+    let has_escape: bool = false
+    while i < n {
+        let hit: u64 = find_json_str_special(src, i, n)
+        if hit >= n {
+            fail .UnexpectedEof { at: n }
+        }
+        let ch: u8 = src[hit]
+        if ch == 34u8 {
+            cur.pos = hit + 1u64
+            return RawStrSpan { span: ByteSpan.new(start, hit), has_escape }
+        }
+        if ch < 32u8 {
+            fail .MalformedJson { at: hit }
+        }
+        // Backslash escape
+        has_escape = true
+        let esc_at: u64 = hit + 1u64
+        if esc_at >= n {
+            fail .UnexpectedEof { at: esc_at }
+        }
+        let esc: u8 = src[esc_at]
+        if esc == 34u8 || esc == 92u8 || esc == 47u8 || esc == 98u8
+            || esc == 102u8 || esc == 110u8 || esc == 114u8 || esc == 116u8 {
+            i = esc_at + 1u64
+        } else if esc == 117u8 {
+            // \uXXXX
+            let u1: u32 = parse_u16_hex4(src, esc_at + 1u64)?
+            let next_i: u64 = esc_at + 5u64
+            if u1 >= 0xD800u32 && u1 <= 0xDBFFu32 {
+                // High surrogate MUST be followed by \uDC00..\uDFFF
+                if next_i + 6u64 > n || src[next_i] != 92u8 || src[next_i + 1u64] != 117u8 {
+                    fail .InvalidEscape { at: esc_at }
+                }
+                let u2: u32 = parse_u16_hex4(src, next_i + 2u64)?
+                if u2 < 0xDC00u32 || u2 > 0xDFFFu32 {
+                    fail .InvalidEscape { at: next_i }
+                }
+                i = next_i + 6u64
+            } else if u1 >= 0xDC00u32 && u1 <= 0xDFFFu32 {
+                // Unpaired low surrogate
+                fail .InvalidEscape { at: esc_at }
+            } else {
+                i = next_i
+            }
+        } else {
+            fail .InvalidEscape { at: esc_at }
+        }
+    }
+    fail .UnexpectedEof { at: n }
+}
+
+/// Push a Unicode scalar value `cp` encoded as UTF-8 into `out`.
+priv fn push_utf8_codepoint(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+/// Materialize an owned `str` from a validated `RawStrSpan`.
+/// Fast path: when `has_escape == false`, copies directly without an escape pass
+/// (strings `<= 23` bytes stay inline in Blood's 24B `str` with 0 heap allocs).
+pub fn decode_raw_str(src: [u8], raw: RawStrSpan) -> str fails { RdapError } {
+    if !raw.has_escape {
+        return std.text.from_utf8_slice(src[raw.span.start..raw.span.end]) catch {
+            std.Malformed { .. } => fail .InvalidUtf8 { at: raw.span.start },
+        }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.span.len())
+    let i: u64 = raw.span.start
+    let end: u64 = raw.span.end
+    while i < end {
+        let hit: u64 = std.bytes.find_byte(src, i, end, 92u8)
+        if hit > i {
+            out.push_bytes(src[i..hit])
+        }
+        if hit >= end {
+            break
+        }
+        let esc_at: u64 = hit + 1u64
+        if esc_at >= end {
+            fail .InvalidEscape { at: esc_at }
+        }
+        let esc: u8 = src[esc_at]
+        if esc == 34u8 {
+            out.push_byte(34u8)
+            i = esc_at + 1u64
+        } else if esc == 92u8 {
+            out.push_byte(92u8)
+            i = esc_at + 1u64
+        } else if esc == 47u8 {
+            out.push_byte(47u8)
+            i = esc_at + 1u64
+        } else if esc == 98u8 {
+            out.push_byte(8u8)
+            i = esc_at + 1u64
+        } else if esc == 102u8 {
+            out.push_byte(12u8)
+            i = esc_at + 1u64
+        } else if esc == 110u8 {
+            out.push_byte(10u8)
+            i = esc_at + 1u64
+        } else if esc == 114u8 {
+            out.push_byte(13u8)
+            i = esc_at + 1u64
+        } else if esc == 116u8 {
+            out.push_byte(9u8)
+            i = esc_at + 1u64
+        } else if esc == 117u8 {
+            let u1: u32 = parse_u16_hex4(src, esc_at + 1u64)?
+            let next_i: u64 = esc_at + 5u64
+            if u1 >= 0xD800u32 && u1 <= 0xDBFFu32 {
+                if next_i + 6u64 > end || src[next_i] != 92u8 || src[next_i + 1u64] != 117u8 {
+                    fail .InvalidEscape { at: esc_at }
+                }
+                let u2: u32 = parse_u16_hex4(src, next_i + 2u64)?
+                if u2 < 0xDC00u32 || u2 > 0xDFFFu32 {
+                    fail .InvalidEscape { at: next_i }
+                }
+                let cp: u32 = 0x10000u32 + (((u1 - 0xD800u32) << 10u32) | (u2 - 0xDC00u32))
+                push_utf8_codepoint(mut out, cp)
+                i = next_i + 6u64
+            } else {
+                push_utf8_codepoint(mut out, u1)
+                i = next_i
+            }
+        } else {
+            fail .InvalidEscape { at: esc_at }
+        }
+    }
+    out.into_str() catch {
+        std.Malformed { .. } => fail .InvalidUtf8 { at: raw.span.start },
+    }
+}
+
+/// Zero-allocation comparison between a scanned `RawStrSpan` (key or token) and ASCII literal `lit`.
+/// Supports fast direct byte compare when unescaped; falls back to escape-aware compare if escaped.
+@inline(always)
+pub fn raw_str_eq(src: [u8], raw: RawStrSpan, lit: str) -> bool {
+    if !raw.has_escape {
+        return raw.span.eq_str(src, lit)
+    }
+    raw_str_eq_escaped(src, raw, lit)
+}
+
+/// Zero-allocation escape-aware equality for rare JSON keys/strings containing backslash escapes.
+priv fn raw_str_eq_escaped(src: [u8], raw: RawStrSpan, lit: str) -> bool {
+    let lb: [u8] = lit
+    let ln: u64 = lb.len()
+    let i: u64 = raw.span.start
+    let end: u64 = raw.span.end
+    let j: u64 = 0u64
+    while i < end {
+        let ch: u8 = src[i]
+        if ch != 92u8 {
+            if j >= ln || lb[j] != ch {
+                return false
+            }
+            i += 1u64
+            j += 1u64
+        } else {
+            let esc_at: u64 = i + 1u64
+            if esc_at >= end {
+                return false
+            }
+            let esc: u8 = src[esc_at]
+            if esc == 117u8 {
+                let u1: u32 = parse_u16_hex4(src, esc_at + 1u64) catch {
+                    RdapError.EmptyInput
+                    | RdapError.InvalidUtf8 { .. }
+                    | RdapError.MalformedJson { .. }
+                    | RdapError.UnexpectedEof { .. }
+                    | RdapError.UnexpectedToken { .. }
+                    | RdapError.DepthLimitExceeded { .. }
+                    | RdapError.InvalidEscape { .. }
+                    | RdapError.InvalidNumber { .. }
+                    | RdapError.IntegerOverflow { .. }
+                    | RdapError.WrongJsonType { .. }
+                    | RdapError.UnknownObjectClass { .. }
+                    | RdapError.UnknownResponseType { .. }
+                    | RdapError.InvalidVCard { .. }
+                    | RdapError.InvalidQuery { .. }
+                    | RdapError.InvalidPercentEncoding { .. }
+                    | RdapError.InvalidWriterInput => return false,
+                }
+                if u1 >= 0x80u32 || j >= ln || lb[j] != u1.to_u8() {
+                    return false
+                }
+                i = esc_at + 5u64
+                j += 1u64
+            } else {
+                let decoded: u8 = if esc == 34u8 { 34u8 }
+                    else if esc == 92u8 { 92u8 }
+                    else if esc == 47u8 { 47u8 }
+                    else if esc == 98u8 { 8u8 }
+                    else if esc == 102u8 { 12u8 }
+                    else if esc == 110u8 { 10u8 }
+                    else if esc == 114u8 { 13u8 }
+                    else if esc == 116u8 { 9u8 }
+                    else { return false }
+                if j >= ln || lb[j] != decoded {
+                    return false
+                }
+                i = esc_at + 1u64
+                j += 1u64
+            }
+        }
+    }
+    j == ln
+}
+
+/// Scan and decode a JSON string into an owned `str`.
+@inline(always)
+pub fn scan_string(src: [u8], mut cur: JsonScanner) -> str fails { RdapError } {
+    let raw: RawStrSpan = scan_string_raw(src, mut cur)?
+    decode_raw_str(src, raw)?
+}
+
+/// Validate and scan a JSON number token without allocating, returning its raw `ByteSpan`.
+pub fn scan_number_span(src: [u8], mut cur: JsonScanner) -> ByteSpan fails { RdapError } {
+    skip_ws(src, mut cur)
+    let n: u64 = src.len()
+    let start: u64 = cur.pos
+    let i: u64 = start
+    if i >= n {
+        fail .UnexpectedEof { at: i }
+    }
+    if src[i] == 45u8 {
+        i += 1u64
+        if i >= n {
+            fail .InvalidNumber { at: start }
+        }
+    }
+    if src[i] == 48u8 {
+        i += 1u64
+        if i < n && src[i] >= 48u8 && src[i] <= 57u8 {
+            // Leading zero followed by digit is invalid RFC 8259 JSON
+            fail .InvalidNumber { at: i }
+        }
+    } else if src[i] >= 49u8 && src[i] <= 57u8 {
+        i += 1u64
+        while i < n && src[i] >= 48u8 && src[i] <= 57u8 {
+            i += 1u64
+        }
+    } else {
+        fail .InvalidNumber { at: i }
+    }
+    if i < n && src[i] == 46u8 {
+        i += 1u64
+        if i >= n || src[i] < 48u8 || src[i] > 57u8 {
+            fail .InvalidNumber { at: i }
+        }
+        while i < n && src[i] >= 48u8 && src[i] <= 57u8 {
+            i += 1u64
+        }
+    }
+    if i < n && (src[i] == 101u8 || src[i] == 69u8) {
+        i += 1u64
+        if i < n && (src[i] == 43u8 || src[i] == 45u8) {
+            i += 1u64
+        }
+        if i >= n || src[i] < 48u8 || src[i] > 57u8 {
+            fail .InvalidNumber { at: i }
+        }
+        while i < n && src[i] >= 48u8 && src[i] <= 57u8 {
+            i += 1u64
+        }
+    }
+    cur.pos = i
+    ByteSpan.new(start, i)
+}
+
+/// Scan an unsigned 64-bit integer, accepting either a JSON integer or a lenient
+/// numeric JSON string (matching upstream `Numberish<T>`).
+pub fn scan_u64_lenient(src: [u8], mut cur: JsonScanner) -> u64 fails { RdapError } {
+    let b: u8 = peek_byte(src, mut cur)?
+    if b == 34u8 {
+        let at: u64 = cur.pos
+        let raw: RawStrSpan = scan_string_raw(src, mut cur)?
+        if raw.has_escape {
+            fail .InvalidNumber { at }
+        }
+        return parse_u64_ascii(src[raw.span.start..raw.span.end], raw.span.start)?
+    }
+    let sp: ByteSpan = scan_number_span(src, mut cur)?
+    parse_u64_ascii(src[sp.start..sp.end], sp.start)?
+}
+
+/// Scan a lenient `u32` (`Numberish<u32>`).
+pub fn scan_u32_lenient(src: [u8], mut cur: JsonScanner) -> u32 fails { RdapError } {
+    let at: u64 = cur.pos
+    let v: u64 = scan_u64_lenient(src, mut cur)?
+    if v > 4294967295u64 {
+        fail .IntegerOverflow { at }
+    }
+    v.to_u32()
+}
+
+/// Scan a lenient `u16` (`Numberish<u16>`).
+pub fn scan_u16_lenient(src: [u8], mut cur: JsonScanner) -> u16 fails { RdapError } {
+    let at: u64 = cur.pos
+    let v: u64 = scan_u64_lenient(src, mut cur)?
+    if v > 65535u64 {
+        fail .IntegerOverflow { at }
+    }
+    v.to_u16()
+}
+
+/// Scan a lenient `u8` (`Numberish<u8>`).
+pub fn scan_u8_lenient(src: [u8], mut cur: JsonScanner) -> u8 fails { RdapError } {
+    let at: u64 = cur.pos
+    let v: u64 = scan_u64_lenient(src, mut cur)?
+    if v > 255u64 {
+        fail .IntegerOverflow { at }
+    }
+    v.to_u8()
+}
+
+/// Scan a signed 64-bit integer from a JSON number literal.
+pub fn scan_i64(src: [u8], mut cur: JsonScanner) -> i64 fails { RdapError } {
+    let sp: ByteSpan = scan_number_span(src, mut cur)?
+    let neg: bool = src[sp.start] == 45u8
+    let start: u64 = if neg { sp.start + 1u64 } else { sp.start }
+    let mag: u64 = parse_u64_ascii(src[start..sp.end], start)?
+    if neg {
+        if mag > 9223372036854775808u64 {
+            fail .IntegerOverflow { at: sp.start }
+        }
+        if mag == 9223372036854775808u64 {
+            return std.i64.MIN
+        }
+        -(mag.to_i64())
+    } else {
+        if mag > 9223372036854775807u64 {
+            fail .IntegerOverflow { at: sp.start }
+        }
+        mag.to_i64()
+    }
+}
+
+/// Consume literal `null` at cursor.
+pub fn scan_null(src: [u8], mut cur: JsonScanner) fails { RdapError } {
+    skip_ws(src, mut cur)
+    let p: u64 = cur.pos
+    if p + 4u64 > src.len()
+        || src[p] != 110u8
+        || src[p + 1u64] != 117u8
+        || src[p + 2u64] != 108u8
+        || src[p + 3u64] != 108u8 {
+        fail .WrongJsonType { at: p }
+    }
+    cur.pos = p + 4u64
+}
+
+/// Consume literal `true` or `false` at cursor.
+pub fn scan_bool(src: [u8], mut cur: JsonScanner) -> bool fails { RdapError } {
+    skip_ws(src, mut cur)
+    let p: u64 = cur.pos
+    let n: u64 = src.len()
+    if p + 4u64 <= n
+        && src[p] == 116u8
+        && src[p + 1u64] == 114u8
+        && src[p + 2u64] == 117u8
+        && src[p + 3u64] == 101u8 {
+        cur.pos = p + 4u64
+        return true
+    }
+    if p + 5u64 <= n
+        && src[p] == 102u8
+        && src[p + 1u64] == 97u8
+        && src[p + 2u64] == 108u8
+        && src[p + 3u64] == 115u8
+        && src[p + 4u64] == 101u8 {
+        cur.pos = p + 5u64
+        return false
+    }
+    fail .WrongJsonType { at: p }
+}
+
+/// Lenient boolean matching `icann-rdap-common`'s `Boolish` (`true`/`false` or `"true"`/`"false"`).
+pub fn scan_bool_lenient(src: [u8], mut cur: JsonScanner) -> bool fails { RdapError } {
+    let b: u8 = peek_byte(src, mut cur)?
+    if b == 34u8 {
+        let at: u64 = cur.pos
+        let raw: RawStrSpan = scan_string_raw(src, mut cur)?
+        if raw_str_eq(src, raw, "true") || raw_str_eq(src, raw, "TRUE") {
+            return true
+        }
+        if raw_str_eq(src, raw, "false") || raw_str_eq(src, raw, "FALSE") {
+            return false
+        }
+        fail .WrongJsonType { at }
+    }
+    scan_bool(src, mut cur)?
+}
+
+/// Lenient string matching `icann-rdap-common`'s `Stringish` (string, number, or boolean).
+pub fn scan_stringish(src: [u8], mut cur: JsonScanner) -> str fails { RdapError } {
+    let b: u8 = peek_byte(src, mut cur)?
+    if b == 34u8 {
+        return scan_string(src, mut cur)?
+    }
+    if b == 116u8 || b == 102u8 {
+        let v: bool = scan_bool(src, mut cur)?
+        return if v { "true" } else { "false" }
+    }
+    if b == 45u8 || (b >= 48u8 && b <= 57u8) {
+        let sp: ByteSpan = scan_number_span(src, mut cur)?
+        return std.text.from_utf8_slice(src[sp.start..sp.end]) catch {
+            std.Malformed { .. } => fail .InvalidUtf8 { at: sp.start },
+        }
+    }
+    fail .WrongJsonType { at: cur.pos }
+}
+
+/// Parse an array of strings, or leniently a single string (matching `VectorStringish`).
+pub fn scan_string_vec_lenient(src: [u8], mut cur: JsonScanner, depth: u64) -> Vec<str> fails { RdapError } {
+    let b: u8 = peek_byte(src, mut cur)?
+    if b == 34u8 {
+        let out: Vec<str> = Vec.with_capacity<str>(1u64)
+        out.push(scan_string(src, mut cur)?)
+        return out
+    }
+    if b != 91u8 {
+        fail .WrongJsonType { at: cur.pos }
+    }
+    if depth >= MAX_DEPTH {
+        fail .DepthLimitExceeded { at: cur.pos }
+    }
+    cur.pos += 1u64
+    let out: Vec<str> = []
+    if peek_byte(src, mut cur)? == 93u8 {
+        cur.pos += 1u64
+        return out
+    }
+    while true {
+        out.push(scan_stringish(src, mut cur)?)
+        let sep: u8 = peek_byte(src, mut cur)?
+        if sep == 44u8 {
+            cur.pos += 1u64
+        } else if sep == 93u8 {
+            cur.pos += 1u64
+            return out
+        } else {
+            fail .UnexpectedToken { at: cur.pos }
+        }
+    }
+    out
+}
+
+/// Strictly validate and skip any arbitrary JSON value starting at `cur` with
+/// zero heap allocations and fixed `MAX_DEPTH` (`32`) stack protection.
+pub fn skip_value(src: [u8], mut cur: JsonScanner, start_depth: u64) fails { RdapError } {
+    // Fixed stack of container modes: 1u8 = Object, 2u8 = Array
+    let stack: [u8; 36] = [0u8; 36]
+    let sp: u64 = 0u64
+
+    while true {
+        // Parse one value
+        let b: u8 = peek_byte(src, mut cur)?
+        let entered_container: bool = false
+        if b == 123u8 {
+            // '{'
+            if start_depth + sp >= MAX_DEPTH {
+                fail .DepthLimitExceeded { at: cur.pos }
+            }
+            cur.pos += 1u64
+            let nb: u8 = peek_byte(src, mut cur)?
+            if nb == 125u8 {
+                cur.pos += 1u64
+            } else {
+                // First object key + colon
+                let _ = scan_string_raw(src, mut cur)?
+                expect_byte(src, mut cur, 58u8)?
+                stack[sp] = 1u8
+                sp += 1u64
+                entered_container = true
+            }
+        } else if b == 91u8 {
+            // '['
+            if start_depth + sp >= MAX_DEPTH {
+                fail .DepthLimitExceeded { at: cur.pos }
+            }
+            cur.pos += 1u64
+            let nb: u8 = peek_byte(src, mut cur)?
+            if nb == 93u8 {
+                cur.pos += 1u64
+            } else {
+                stack[sp] = 2u8
+                sp += 1u64
+                entered_container = true
+            }
+        } else if b == 34u8 {
+            let _ = scan_string_raw(src, mut cur)?
+        } else if b == 116u8 || b == 102u8 {
+            let _ = scan_bool(src, mut cur)?
+        } else if b == 110u8 {
+            scan_null(src, mut cur)?
+        } else if b == 45u8 || (b >= 48u8 && b <= 57u8) {
+            let _ = scan_number_span(src, mut cur)?
+        } else {
+            fail .MalformedJson { at: cur.pos }
+        }
+
+        if entered_container {
+            continue
+        }
+
+        // Value completed: unwind open containers until we find a comma or finish
+        while sp > 0u64 {
+            let mode: u8 = stack[sp - 1u64]
+            let sep: u8 = peek_byte(src, mut cur)?
+            if mode == 1u8 {
+                if sep == 44u8 {
+                    cur.pos += 1u64
+                    let _ = scan_string_raw(src, mut cur)?
+                    expect_byte(src, mut cur, 58u8)?
+                    break
+                } else if sep == 125u8 {
+                    cur.pos += 1u64
+                    sp -= 1u64
+                } else {
+                    fail .UnexpectedToken { at: cur.pos }
+                }
+            } else {
+                if sep == 44u8 {
+                    cur.pos += 1u64
+                    break
+                } else if sep == 93u8 {
+                    cur.pos += 1u64
+                    sp -= 1u64
+                } else {
+                    fail .UnexpectedToken { at: cur.pos }
+                }
+            }
+        }
+        if sp == 0u64 {
+            return
+        }
+    }
+}
+
+/// Ensure no trailing non-whitespace bytes remain after a top-level JSON document.
+pub fn ensure_eof(src: [u8], mut cur: JsonScanner) fails { RdapError } {
+    skip_ws(src, mut cur)
+    if cur.pos != src.len() {
+        fail .UnexpectedToken { at: cur.pos }
+    }
+}

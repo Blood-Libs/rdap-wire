@@ -1,0 +1,1552 @@
+/// Direct single-pass typed JSON parser for RFC 9083 ICANN RDAP responses over
+/// raw UTF-8 `[u8]` byte slices and `view str`.
+///
+/// Decodes straight into typed `RdapResponse` structures without constructing
+/// an intermediate `JsonValue` DOM tree, using length-dispatched zero-alloc key
+/// matching and SIMD string scanning. Supports all 5 RFC 9083 object classes
+/// (`Domain`, `Entity`, `Nameserver`, `Autnum`, `IpNetwork` + `cidr0_cidrs`),
+/// search results, `ErrorResponse`, `Help`, RFC 7095 `vcardArray`, lenient
+/// server fields (`Stringish`/`VectorStringish`/`Numberish`/`Boolish`), and
+/// arbitrary key ordering in a single pass with strict `MAX_DEPTH` (`32`) guards.
+namespace rdap_wire
+
+// ---------------------------------------------------------------------------
+// Common RFC 9083 Sub-Structure Parsers (§4 & §5)
+// ---------------------------------------------------------------------------
+
+/// Parse a single RFC 9083 §4.2 `Link` object.
+priv fn parse_link_obj(src: [u8], mut cur: JsonScanner, depth: u64) -> Link fails { RdapError } {
+    if depth >= MAX_DEPTH {
+        fail .DepthLimitExceeded { at: cur.pos }
+    }
+    expect_byte(src, mut cur, 123u8)?
+    let link: Link = Link.new()
+    if peek_byte(src, mut cur)? == 125u8 {
+        cur.pos += 1u64
+        return link
+    }
+    while true {
+        let key: RawStrSpan = scan_string_raw(src, mut cur)?
+        expect_byte(src, mut cur, 58u8)?
+        if peek_byte(src, mut cur)? == 110u8 {
+            scan_null(src, mut cur)?
+        } else if raw_str_eq(src, key, "href") {
+            link.href = .Some(scan_string(src, mut cur)?)
+        } else if raw_str_eq(src, key, "rel") {
+            link.rel = .Some(scan_string(src, mut cur)?)
+        } else if raw_str_eq(src, key, "value") {
+            link.value = .Some(scan_string(src, mut cur)?)
+        } else if raw_str_eq(src, key, "type") {
+            link.link_type = .Some(scan_string(src, mut cur)?)
+        } else if raw_str_eq(src, key, "title") {
+            link.title = .Some(scan_string(src, mut cur)?)
+        } else if raw_str_eq(src, key, "media") {
+            link.media = .Some(scan_string(src, mut cur)?)
+        } else if raw_str_eq(src, key, "hreflang") {
+            link.hreflang = scan_string_vec_lenient(src, mut cur, depth + 1u64)?
+        } else {
+            skip_value(src, mut cur, depth + 1u64)?
+        }
+        let sep: u8 = peek_byte(src, mut cur)?
+        if sep == 44u8 {
+            cur.pos += 1u64
+        } else if sep == 125u8 {
+            cur.pos += 1u64
+            return link
+        } else {
+            fail .UnexpectedToken { at: cur.pos }
+        }
+    }
+    link
+}
+
+/// Parse a JSON array of `Link` objects.
+priv fn parse_links_array(src: [u8], mut cur: JsonScanner, depth: u64) -> Vec<Link> fails { RdapError } {
+    if depth >= MAX_DEPTH {
+        fail .DepthLimitExceeded { at: cur.pos }
+    }
+    expect_byte(src, mut cur, 91u8)?
+    let out: Vec<Link> = []
+    if peek_byte(src, mut cur)? == 93u8 {
+        cur.pos += 1u64
+        return out
+    }
+    while true {
+        out.push(parse_link_obj(src, mut cur, depth + 1u64)?)
+        let sep: u8 = peek_byte(src, mut cur)?
+        if sep == 44u8 {
+            cur.pos += 1u64
+        } else if sep == 93u8 {
+            cur.pos += 1u64
+            return out
+        } else {
+            fail .UnexpectedToken { at: cur.pos }
+        }
+    }
+    out
+}
+
+/// Parse a single RFC 9083 §4.3 `Notice` or `Remark` object.
+priv fn parse_notice_obj(src: [u8], mut cur: JsonScanner, depth: u64) -> NoticeOrRemark fails { RdapError } {
+    if depth >= MAX_DEPTH {
+        fail .DepthLimitExceeded { at: cur.pos }
+    }
+    expect_byte(src, mut cur, 123u8)?
+    let nr: NoticeOrRemark = NoticeOrRemark.new()
+    if peek_byte(src, mut cur)? == 125u8 {
+        cur.pos += 1u64
+        return nr
+    }
+    while true {
+        let key: RawStrSpan = scan_string_raw(src, mut cur)?
+        expect_byte(src, mut cur, 58u8)?
+        if peek_byte(src, mut cur)? == 110u8 {
+            scan_null(src, mut cur)?
+        } else if raw_str_eq(src, key, "title") {
+            nr.title = .Some(scan_string(src, mut cur)?)
+        } else if raw_str_eq(src, key, "type") {
+            nr.notice_type = .Some(scan_string(src, mut cur)?)
+        } else if raw_str_eq(src, key, "description") {
+            nr.description = scan_string_vec_lenient(src, mut cur, depth + 1u64)?
+        } else if raw_str_eq(src, key, "links") {
+            nr.links = parse_links_array(src, mut cur, depth + 1u64)?
+        } else {
+            skip_value(src, mut cur, depth + 1u64)?
+        }
+        let sep: u8 = peek_byte(src, mut cur)?
+        if sep == 44u8 {
+            cur.pos += 1u64
+        } else if sep == 125u8 {
+            cur.pos += 1u64
+            return nr
+        } else {
+            fail .UnexpectedToken { at: cur.pos }
+        }
+    }
+    nr
+}
+
+/// Parse a JSON array of `NoticeOrRemark` objects.
+priv fn parse_notices_array(src: [u8], mut cur: JsonScanner, depth: u64) -> Vec<NoticeOrRemark> fails { RdapError } {
+    if depth >= MAX_DEPTH {
+        fail .DepthLimitExceeded { at: cur.pos }
+    }
+    expect_byte(src, mut cur, 91u8)?
+    let out: Vec<NoticeOrRemark> = []
+    if peek_byte(src, mut cur)? == 93u8 {
+        cur.pos += 1u64
+        return out
+    }
+    while true {
+        out.push(parse_notice_obj(src, mut cur, depth + 1u64)?)
+        let sep: u8 = peek_byte(src, mut cur)?
+        if sep == 44u8 {
+            cur.pos += 1u64
+        } else if sep == 93u8 {
+            cur.pos += 1u64
+            return out
+        } else {
+            fail .UnexpectedToken { at: cur.pos }
+        }
+    }
+    out
+}
+
+/// Parse a single RFC 9083 §4.5 `Event` object.
+priv fn parse_event_obj(src: [u8], mut cur: JsonScanner, depth: u64) -> Event fails { RdapError } {
+    if depth >= MAX_DEPTH {
+        fail .DepthLimitExceeded { at: cur.pos }
+    }
+    expect_byte(src, mut cur, 123u8)?
+    let ev: Event = Event.new()
+    if peek_byte(src, mut cur)? == 125u8 {
+        cur.pos += 1u64
+        return ev
+    }
+    while true {
+        let key: RawStrSpan = scan_string_raw(src, mut cur)?
+        expect_byte(src, mut cur, 58u8)?
+        if peek_byte(src, mut cur)? == 110u8 {
+            scan_null(src, mut cur)?
+        } else if raw_str_eq(src, key, "eventAction") {
+            ev.event_action = .Some(scan_string(src, mut cur)?)
+        } else if raw_str_eq(src, key, "eventDate") {
+            ev.event_date = .Some(scan_string(src, mut cur)?)
+        } else if raw_str_eq(src, key, "eventActor") {
+            ev.event_actor = .Some(scan_string(src, mut cur)?)
+        } else if raw_str_eq(src, key, "links") {
+            ev.links = parse_links_array(src, mut cur, depth + 1u64)?
+        } else {
+            skip_value(src, mut cur, depth + 1u64)?
+        }
+        let sep: u8 = peek_byte(src, mut cur)?
+        if sep == 44u8 {
+            cur.pos += 1u64
+        } else if sep == 125u8 {
+            cur.pos += 1u64
+            return ev
+        } else {
+            fail .UnexpectedToken { at: cur.pos }
+        }
+    }
+    ev
+}
+
+/// Parse a JSON array of `Event` objects.
+priv fn parse_events_array(src: [u8], mut cur: JsonScanner, depth: u64) -> Vec<Event> fails { RdapError } {
+    if depth >= MAX_DEPTH {
+        fail .DepthLimitExceeded { at: cur.pos }
+    }
+    expect_byte(src, mut cur, 91u8)?
+    let out: Vec<Event> = []
+    if peek_byte(src, mut cur)? == 93u8 {
+        cur.pos += 1u64
+        return out
+    }
+    while true {
+        out.push(parse_event_obj(src, mut cur, depth + 1u64)?)
+        let sep: u8 = peek_byte(src, mut cur)?
+        if sep == 44u8 {
+            cur.pos += 1u64
+        } else if sep == 93u8 {
+            cur.pos += 1u64
+            return out
+        } else {
+            fail .UnexpectedToken { at: cur.pos }
+        }
+    }
+    out
+}
+
+/// Parse a single RFC 9083 §4.8 `PublicId` object.
+priv fn parse_public_id_obj(src: [u8], mut cur: JsonScanner, depth: u64) -> PublicId fails { RdapError } {
+    if depth >= MAX_DEPTH {
+        fail .DepthLimitExceeded { at: cur.pos }
+    }
+    expect_byte(src, mut cur, 123u8)?
+    let pid: PublicId = PublicId.new()
+    if peek_byte(src, mut cur)? == 125u8 {
+        cur.pos += 1u64
+        return pid
+    }
+    while true {
+        let key: RawStrSpan = scan_string_raw(src, mut cur)?
+        expect_byte(src, mut cur, 58u8)?
+        if peek_byte(src, mut cur)? == 110u8 {
+            scan_null(src, mut cur)?
+        } else if raw_str_eq(src, key, "type") {
+            pid.id_type = .Some(scan_stringish(src, mut cur)?)
+        } else if raw_str_eq(src, key, "identifier") {
+            pid.identifier = .Some(scan_stringish(src, mut cur)?)
+        } else {
+            skip_value(src, mut cur, depth + 1u64)?
+        }
+        let sep: u8 = peek_byte(src, mut cur)?
+        if sep == 44u8 {
+            cur.pos += 1u64
+        } else if sep == 125u8 {
+            cur.pos += 1u64
+            return pid
+        } else {
+            fail .UnexpectedToken { at: cur.pos }
+        }
+    }
+    pid
+}
+
+/// Parse a JSON array of `PublicId` objects.
+priv fn parse_public_ids_array(src: [u8], mut cur: JsonScanner, depth: u64) -> Vec<PublicId> fails { RdapError } {
+    if depth >= MAX_DEPTH {
+        fail .DepthLimitExceeded { at: cur.pos }
+    }
+    expect_byte(src, mut cur, 91u8)?
+    let out: Vec<PublicId> = []
+    if peek_byte(src, mut cur)? == 93u8 {
+        cur.pos += 1u64
+        return out
+    }
+    while true {
+        out.push(parse_public_id_obj(src, mut cur, depth + 1u64)?)
+        let sep: u8 = peek_byte(src, mut cur)?
+        if sep == 44u8 {
+            cur.pos += 1u64
+        } else if sep == 93u8 {
+            cur.pos += 1u64
+            return out
+        } else {
+            fail .UnexpectedToken { at: cur.pos }
+        }
+    }
+    out
+}
+
+/// Parse `ipAddresses` (`{"v4": [...], "v6": [...]}`).
+priv fn parse_ip_addresses_obj(src: [u8], mut cur: JsonScanner, depth: u64) -> IpAddresses fails { RdapError } {
+    if depth >= MAX_DEPTH {
+        fail .DepthLimitExceeded { at: cur.pos }
+    }
+    expect_byte(src, mut cur, 123u8)?
+    let ips: IpAddresses = IpAddresses.new()
+    if peek_byte(src, mut cur)? == 125u8 {
+        cur.pos += 1u64
+        return ips
+    }
+    while true {
+        let key: RawStrSpan = scan_string_raw(src, mut cur)?
+        expect_byte(src, mut cur, 58u8)?
+        if peek_byte(src, mut cur)? == 110u8 {
+            scan_null(src, mut cur)?
+        } else if raw_str_eq(src, key, "v4") {
+            ips.v4 = scan_string_vec_lenient(src, mut cur, depth + 1u64)?
+        } else if raw_str_eq(src, key, "v6") {
+            ips.v6 = scan_string_vec_lenient(src, mut cur, depth + 1u64)?
+        } else {
+            skip_value(src, mut cur, depth + 1u64)?
+        }
+        let sep: u8 = peek_byte(src, mut cur)?
+        if sep == 44u8 {
+            cur.pos += 1u64
+        } else if sep == 125u8 {
+            cur.pos += 1u64
+            return ips
+        } else {
+            fail .UnexpectedToken { at: cur.pos }
+        }
+    }
+    ips
+}
+
+/// Parse a `VariantName` object.
+priv fn parse_variant_name_obj(src: [u8], mut cur: JsonScanner, depth: u64) -> VariantName fails { RdapError } {
+    if depth >= MAX_DEPTH {
+        fail .DepthLimitExceeded { at: cur.pos }
+    }
+    expect_byte(src, mut cur, 123u8)?
+    let vn: VariantName = VariantName { ldh_name: .None, unicode_name: .None }
+    if peek_byte(src, mut cur)? == 125u8 {
+        cur.pos += 1u64
+        return vn
+    }
+    while true {
+        let key: RawStrSpan = scan_string_raw(src, mut cur)?
+        expect_byte(src, mut cur, 58u8)?
+        if peek_byte(src, mut cur)? == 110u8 {
+            scan_null(src, mut cur)?
+        } else if raw_str_eq(src, key, "ldhName") {
+            vn.ldh_name = .Some(scan_string(src, mut cur)?)
+        } else if raw_str_eq(src, key, "unicodeName") {
+            vn.unicode_name = .Some(scan_string(src, mut cur)?)
+        } else {
+            skip_value(src, mut cur, depth + 1u64)?
+        }
+        let sep: u8 = peek_byte(src, mut cur)?
+        if sep == 44u8 {
+            cur.pos += 1u64
+        } else if sep == 125u8 {
+            cur.pos += 1u64
+            return vn
+        } else {
+            fail .UnexpectedToken { at: cur.pos }
+        }
+    }
+    vn
+}
+
+/// Parse a `Variant` object.
+priv fn parse_variant_obj(src: [u8], mut cur: JsonScanner, depth: u64) -> Variant fails { RdapError } {
+    if depth >= MAX_DEPTH {
+        fail .DepthLimitExceeded { at: cur.pos }
+    }
+    expect_byte(src, mut cur, 123u8)?
+    let v: Variant = Variant { relations: [], idn_table: .None, variant_names: [] }
+    if peek_byte(src, mut cur)? == 125u8 {
+        cur.pos += 1u64
+        return v
+    }
+    while true {
+        let key: RawStrSpan = scan_string_raw(src, mut cur)?
+        expect_byte(src, mut cur, 58u8)?
+        if peek_byte(src, mut cur)? == 110u8 {
+            scan_null(src, mut cur)?
+        } else if raw_str_eq(src, key, "relation") {
+            v.relations = scan_string_vec_lenient(src, mut cur, depth + 1u64)?
+        } else if raw_str_eq(src, key, "idnTable") {
+            v.idn_table = .Some(scan_string(src, mut cur)?)
+        } else if raw_str_eq(src, key, "variantNames") {
+            expect_byte(src, mut cur, 91u8)?
+            if peek_byte(src, mut cur)? != 93u8 {
+                while true {
+                    v.variant_names.push(parse_variant_name_obj(src, mut cur, depth + 2u64)?)
+                    let s2: u8 = peek_byte(src, mut cur)?
+                    if s2 == 44u8 {
+                        cur.pos += 1u64
+                    } else if s2 == 93u8 {
+                        cur.pos += 1u64
+                        break
+                    } else {
+                        fail .UnexpectedToken { at: cur.pos }
+                    }
+                }
+            } else {
+                cur.pos += 1u64
+            }
+        } else {
+            skip_value(src, mut cur, depth + 1u64)?
+        }
+        let sep: u8 = peek_byte(src, mut cur)?
+        if sep == 44u8 {
+            cur.pos += 1u64
+        } else if sep == 125u8 {
+            cur.pos += 1u64
+            return v
+        } else {
+            fail .UnexpectedToken { at: cur.pos }
+        }
+    }
+    v
+}
+
+/// Parse a JSON array of `Variant` objects.
+priv fn parse_variants_array(src: [u8], mut cur: JsonScanner, depth: u64) -> Vec<Variant> fails { RdapError } {
+    if depth >= MAX_DEPTH {
+        fail .DepthLimitExceeded { at: cur.pos }
+    }
+    expect_byte(src, mut cur, 91u8)?
+    let out: Vec<Variant> = []
+    if peek_byte(src, mut cur)? == 93u8 {
+        cur.pos += 1u64
+        return out
+    }
+    while true {
+        out.push(parse_variant_obj(src, mut cur, depth + 1u64)?)
+        let sep: u8 = peek_byte(src, mut cur)?
+        if sep == 44u8 {
+            cur.pos += 1u64
+        } else if sep == 93u8 {
+            cur.pos += 1u64
+            return out
+        } else {
+            fail .UnexpectedToken { at: cur.pos }
+        }
+    }
+    out
+}
+
+/// Parse a DNSSEC `DsData` object.
+priv fn parse_ds_data_obj(src: [u8], mut cur: JsonScanner, depth: u64) -> DsData fails { RdapError } {
+    if depth >= MAX_DEPTH {
+        fail .DepthLimitExceeded { at: cur.pos }
+    }
+    expect_byte(src, mut cur, 123u8)?
+    let ds: DsData = DsData {
+        key_tag: .None,
+        algorithm: .None,
+        digest: .None,
+        digest_type: .None,
+        links: [],
+        events: [],
+    }
+    if peek_byte(src, mut cur)? == 125u8 {
+        cur.pos += 1u64
+        return ds
+    }
+    while true {
+        let key: RawStrSpan = scan_string_raw(src, mut cur)?
+        expect_byte(src, mut cur, 58u8)?
+        if peek_byte(src, mut cur)? == 110u8 {
+            scan_null(src, mut cur)?
+        } else if raw_str_eq(src, key, "keyTag") {
+            ds.key_tag = .Some(scan_u32_lenient(src, mut cur)?)
+        } else if raw_str_eq(src, key, "algorithm") {
+            ds.algorithm = .Some(scan_u8_lenient(src, mut cur)?)
+        } else if raw_str_eq(src, key, "digestType") {
+            ds.digest_type = .Some(scan_u8_lenient(src, mut cur)?)
+        } else if raw_str_eq(src, key, "digest") {
+            ds.digest = .Some(scan_string(src, mut cur)?)
+        } else if raw_str_eq(src, key, "links") {
+            ds.links = parse_links_array(src, mut cur, depth + 1u64)?
+        } else if raw_str_eq(src, key, "events") {
+            ds.events = parse_events_array(src, mut cur, depth + 1u64)?
+        } else {
+            skip_value(src, mut cur, depth + 1u64)?
+        }
+        let sep: u8 = peek_byte(src, mut cur)?
+        if sep == 44u8 {
+            cur.pos += 1u64
+        } else if sep == 125u8 {
+            cur.pos += 1u64
+            return ds
+        } else {
+            fail .UnexpectedToken { at: cur.pos }
+        }
+    }
+    ds
+}
+
+/// Parse a DNSSEC `KeyData` object.
+priv fn parse_key_data_obj(src: [u8], mut cur: JsonScanner, depth: u64) -> KeyData fails { RdapError } {
+    if depth >= MAX_DEPTH {
+        fail .DepthLimitExceeded { at: cur.pos }
+    }
+    expect_byte(src, mut cur, 123u8)?
+    let kd: KeyData = KeyData {
+        flags: .None,
+        protocol: .None,
+        public_key: .None,
+        algorithm: .None,
+        links: [],
+        events: [],
+    }
+    if peek_byte(src, mut cur)? == 125u8 {
+        cur.pos += 1u64
+        return kd
+    }
+    while true {
+        let key: RawStrSpan = scan_string_raw(src, mut cur)?
+        expect_byte(src, mut cur, 58u8)?
+        if peek_byte(src, mut cur)? == 110u8 {
+            scan_null(src, mut cur)?
+        } else if raw_str_eq(src, key, "flags") {
+            kd.flags = .Some(scan_u16_lenient(src, mut cur)?)
+        } else if raw_str_eq(src, key, "protocol") {
+            kd.protocol = .Some(scan_u8_lenient(src, mut cur)?)
+        } else if raw_str_eq(src, key, "algorithm") {
+            kd.algorithm = .Some(scan_u8_lenient(src, mut cur)?)
+        } else if raw_str_eq(src, key, "publicKey") {
+            kd.public_key = .Some(scan_string(src, mut cur)?)
+        } else if raw_str_eq(src, key, "links") {
+            kd.links = parse_links_array(src, mut cur, depth + 1u64)?
+        } else if raw_str_eq(src, key, "events") {
+            kd.events = parse_events_array(src, mut cur, depth + 1u64)?
+        } else {
+            skip_value(src, mut cur, depth + 1u64)?
+        }
+        let sep: u8 = peek_byte(src, mut cur)?
+        if sep == 44u8 {
+            cur.pos += 1u64
+        } else if sep == 125u8 {
+            cur.pos += 1u64
+            return kd
+        } else {
+            fail .UnexpectedToken { at: cur.pos }
+        }
+    }
+    kd
+}
+
+/// Parse `secureDNS` object.
+priv fn parse_secure_dns_obj(src: [u8], mut cur: JsonScanner, depth: u64) -> SecureDns fails { RdapError } {
+    if depth >= MAX_DEPTH {
+        fail .DepthLimitExceeded { at: cur.pos }
+    }
+    expect_byte(src, mut cur, 123u8)?
+    let sd: SecureDns = SecureDns.new()
+    if peek_byte(src, mut cur)? == 125u8 {
+        cur.pos += 1u64
+        return sd
+    }
+    while true {
+        let key: RawStrSpan = scan_string_raw(src, mut cur)?
+        expect_byte(src, mut cur, 58u8)?
+        if peek_byte(src, mut cur)? == 110u8 {
+            scan_null(src, mut cur)?
+        } else if raw_str_eq(src, key, "zoneSigned") {
+            sd.zone_signed = .Some(scan_bool_lenient(src, mut cur)?)
+        } else if raw_str_eq(src, key, "delegationSigned") {
+            sd.delegation_signed = .Some(scan_bool_lenient(src, mut cur)?)
+        } else if raw_str_eq(src, key, "maxSigLife") {
+            sd.max_sig_life = .Some(scan_u64_lenient(src, mut cur)?)
+        } else if raw_str_eq(src, key, "dsData") {
+            expect_byte(src, mut cur, 91u8)?
+            if peek_byte(src, mut cur)? != 93u8 {
+                while true {
+                    sd.ds_data.push(parse_ds_data_obj(src, mut cur, depth + 2u64)?)
+                    let s2: u8 = peek_byte(src, mut cur)?
+                    if s2 == 44u8 {
+                        cur.pos += 1u64
+                    } else if s2 == 93u8 {
+                        cur.pos += 1u64
+                        break
+                    } else {
+                        fail .UnexpectedToken { at: cur.pos }
+                    }
+                }
+            } else {
+                cur.pos += 1u64
+            }
+        } else if raw_str_eq(src, key, "keyData") {
+            expect_byte(src, mut cur, 91u8)?
+            if peek_byte(src, mut cur)? != 93u8 {
+                while true {
+                    sd.key_data.push(parse_key_data_obj(src, mut cur, depth + 2u64)?)
+                    let s2: u8 = peek_byte(src, mut cur)?
+                    if s2 == 44u8 {
+                        cur.pos += 1u64
+                    } else if s2 == 93u8 {
+                        cur.pos += 1u64
+                        break
+                    } else {
+                        fail .UnexpectedToken { at: cur.pos }
+                    }
+                }
+            } else {
+                cur.pos += 1u64
+            }
+        } else {
+            skip_value(src, mut cur, depth + 1u64)?
+        }
+        let sep: u8 = peek_byte(src, mut cur)?
+        if sep == 44u8 {
+            cur.pos += 1u64
+        } else if sep == 125u8 {
+            cur.pos += 1u64
+            return sd
+        } else {
+            fail .UnexpectedToken { at: cur.pos }
+        }
+    }
+    sd
+}
+
+/// Parse a single `Cidr0Cidr` entry (`{"v4prefix": "...", "length": N}` or `v6prefix`).
+priv fn parse_cidr0_obj(src: [u8], mut cur: JsonScanner, depth: u64) -> Cidr0Cidr fails { RdapError } {
+    if depth >= MAX_DEPTH {
+        fail .DepthLimitExceeded { at: cur.pos }
+    }
+    expect_byte(src, mut cur, 123u8)?
+    let kind: Cidr0PrefixKind = .V4
+    let prefix: str = ""
+    let length: Option<u8> = .None
+    if peek_byte(src, mut cur)? == 125u8 {
+        cur.pos += 1u64
+        return Cidr0Cidr { kind, prefix, length }
+    }
+    while true {
+        let key: RawStrSpan = scan_string_raw(src, mut cur)?
+        expect_byte(src, mut cur, 58u8)?
+        if peek_byte(src, mut cur)? == 110u8 {
+            scan_null(src, mut cur)?
+        } else if raw_str_eq(src, key, "v4prefix") {
+            kind = .V4
+            prefix = scan_string(src, mut cur)?
+        } else if raw_str_eq(src, key, "v6prefix") {
+            kind = .V6
+            prefix = scan_string(src, mut cur)?
+        } else if raw_str_eq(src, key, "length") {
+            length = .Some(scan_u8_lenient(src, mut cur)?)
+        } else {
+            skip_value(src, mut cur, depth + 1u64)?
+        }
+        let sep: u8 = peek_byte(src, mut cur)?
+        if sep == 44u8 {
+            cur.pos += 1u64
+        } else if sep == 125u8 {
+            cur.pos += 1u64
+            return Cidr0Cidr { kind, prefix, length }
+        } else {
+            fail .UnexpectedToken { at: cur.pos }
+        }
+    }
+    Cidr0Cidr { kind, prefix, length }
+}
+
+/// Parse a JSON array of `Cidr0Cidr` entries.
+priv fn parse_cidr0_array(src: [u8], mut cur: JsonScanner, depth: u64) -> Vec<Cidr0Cidr> fails { RdapError } {
+    if depth >= MAX_DEPTH {
+        fail .DepthLimitExceeded { at: cur.pos }
+    }
+    expect_byte(src, mut cur, 91u8)?
+    let out: Vec<Cidr0Cidr> = []
+    if peek_byte(src, mut cur)? == 93u8 {
+        cur.pos += 1u64
+        return out
+    }
+    while true {
+        out.push(parse_cidr0_obj(src, mut cur, depth + 1u64)?)
+        let sep: u8 = peek_byte(src, mut cur)?
+        if sep == 44u8 {
+            cur.pos += 1u64
+        } else if sep == 93u8 {
+            cur.pos += 1u64
+            return out
+        } else {
+            fail .UnexpectedToken { at: cur.pos }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Object Class Parsers (Entity, Nameserver, Autnum, IpNetwork, Domain)
+// ---------------------------------------------------------------------------
+
+/// Parse an `Entity` JSON object (either embedded or standalone).
+priv fn parse_entity_obj(src: [u8], mut cur: JsonScanner, depth: u64) -> Entity fails { RdapError } {
+    if depth >= MAX_DEPTH {
+        fail .DepthLimitExceeded { at: cur.pos }
+    }
+    expect_byte(src, mut cur, 123u8)?
+    let ent: Entity = Entity.new()
+    if peek_byte(src, mut cur)? == 125u8 {
+        cur.pos += 1u64
+        return ent
+    }
+    while true {
+        let key: RawStrSpan = scan_string_raw(src, mut cur)?
+        expect_byte(src, mut cur, 58u8)?
+        if peek_byte(src, mut cur)? == 110u8 {
+            scan_null(src, mut cur)?
+        } else {
+            let klen: u64 = if !key.has_escape { key.span.len() } else { 0u64 }
+            if (klen == 6u64 || klen == 0u64) && raw_str_eq(src, key, "handle") {
+                ent.handle = .Some(scan_stringish(src, mut cur)?)
+            } else if (klen == 5u64 || klen == 0u64) && raw_str_eq(src, key, "roles") {
+                ent.roles = scan_string_vec_lenient(src, mut cur, depth + 1u64)?
+            } else if (klen == 10u64 || klen == 0u64) && raw_str_eq(src, key, "vcardArray") {
+                ent.vcard = .Some(parse_jcard(src, mut cur, depth + 1u64)?)
+            } else if (klen == 6u64 || klen == 0u64) && raw_str_eq(src, key, "events") {
+                ent.events = parse_events_array(src, mut cur, depth + 1u64)?
+            } else if (klen == 5u64 || klen == 0u64) && raw_str_eq(src, key, "links") {
+                ent.links = parse_links_array(src, mut cur, depth + 1u64)?
+            } else if (klen == 6u64 || klen == 0u64) && raw_str_eq(src, key, "status") {
+                ent.status = scan_string_vec_lenient(src, mut cur, depth + 1u64)?
+            } else if (klen == 7u64 || klen == 0u64) && raw_str_eq(src, key, "remarks") {
+                ent.remarks = parse_notices_array(src, mut cur, depth + 1u64)?
+            } else if (klen == 9u64 || klen == 0u64) && raw_str_eq(src, key, "publicIds") {
+                ent.public_ids = parse_public_ids_array(src, mut cur, depth + 1u64)?
+            } else if (klen == 8u64 || klen == 0u64) && raw_str_eq(src, key, "entities") {
+                ent.entities = parse_entities_array(src, mut cur, depth + 1u64)?
+            } else if (klen == 6u64 || klen == 0u64) && raw_str_eq(src, key, "port43") {
+                ent.port43 = .Some(scan_string(src, mut cur)?)
+            } else if (klen == 12u64 || klen == 0u64) && raw_str_eq(src, key, "asEventActor") {
+                ent.as_event_actor = parse_events_array(src, mut cur, depth + 1u64)?
+            } else if (klen == 8u64 || klen == 0u64) && raw_str_eq(src, key, "networks") {
+                ent.networks = parse_ip_networks_array(src, mut cur, depth + 1u64)?
+            } else if (klen == 7u64 || klen == 0u64) && raw_str_eq(src, key, "autnums") {
+                ent.autnums = parse_autnums_array(src, mut cur, depth + 1u64)?
+            } else if (klen == 15u64 || klen == 0u64) && raw_str_eq(src, key, "rdapConformance") {
+                ent.rdap_conformance = scan_string_vec_lenient(src, mut cur, depth + 1u64)?
+            } else if (klen == 7u64 || klen == 0u64) && raw_str_eq(src, key, "notices") {
+                ent.notices = parse_notices_array(src, mut cur, depth + 1u64)?
+            } else if (klen == 4u64 || klen == 0u64) && raw_str_eq(src, key, "lang") {
+                ent.lang = .Some(scan_string(src, mut cur)?)
+            } else if (klen == 15u64 || klen == 0u64) && raw_str_eq(src, key, "objectClassName") {
+                let _ = scan_string_raw(src, mut cur)?
+            } else {
+                skip_value(src, mut cur, depth + 1u64)?
+            }
+        }
+        let sep: u8 = peek_byte(src, mut cur)?
+        if sep == 44u8 {
+            cur.pos += 1u64
+        } else if sep == 125u8 {
+            cur.pos += 1u64
+            return ent
+        } else {
+            fail .UnexpectedToken { at: cur.pos }
+        }
+    }
+    ent
+}
+
+/// Parse a JSON array of `Entity` objects.
+priv fn parse_entities_array(src: [u8], mut cur: JsonScanner, depth: u64) -> Vec<Entity> fails { RdapError } {
+    if depth >= MAX_DEPTH {
+        fail .DepthLimitExceeded { at: cur.pos }
+    }
+    expect_byte(src, mut cur, 91u8)?
+    let out: Vec<Entity> = []
+    if peek_byte(src, mut cur)? == 93u8 {
+        cur.pos += 1u64
+        return out
+    }
+    while true {
+        out.push(parse_entity_obj(src, mut cur, depth + 1u64)?)
+        let sep: u8 = peek_byte(src, mut cur)?
+        if sep == 44u8 {
+            cur.pos += 1u64
+        } else if sep == 93u8 {
+            cur.pos += 1u64
+            return out
+        } else {
+            fail .UnexpectedToken { at: cur.pos }
+        }
+    }
+    out
+}
+
+/// Parse a `Nameserver` JSON object.
+priv fn parse_nameserver_obj(src: [u8], mut cur: JsonScanner, depth: u64) -> Nameserver fails { RdapError } {
+    if depth >= MAX_DEPTH {
+        fail .DepthLimitExceeded { at: cur.pos }
+    }
+    expect_byte(src, mut cur, 123u8)?
+    let ns: Nameserver = Nameserver.new()
+    if peek_byte(src, mut cur)? == 125u8 {
+        cur.pos += 1u64
+        return ns
+    }
+    while true {
+        let key: RawStrSpan = scan_string_raw(src, mut cur)?
+        expect_byte(src, mut cur, 58u8)?
+        if peek_byte(src, mut cur)? == 110u8 {
+            scan_null(src, mut cur)?
+        } else {
+            let klen: u64 = if !key.has_escape { key.span.len() } else { 0u64 }
+            if (klen == 7u64 || klen == 0u64) && raw_str_eq(src, key, "ldhName") {
+                ns.ldh_name = .Some(scan_string(src, mut cur)?)
+            } else if (klen == 11u64 || klen == 0u64) && raw_str_eq(src, key, "ipAddresses") {
+                ns.ip_addresses = .Some(parse_ip_addresses_obj(src, mut cur, depth + 1u64)?)
+            } else if (klen == 6u64 || klen == 0u64) && raw_str_eq(src, key, "handle") {
+                ns.handle = .Some(scan_stringish(src, mut cur)?)
+            } else if (klen == 11u64 || klen == 0u64) && raw_str_eq(src, key, "unicodeName") {
+                ns.unicode_name = .Some(scan_string(src, mut cur)?)
+            } else if (klen == 6u64 || klen == 0u64) && raw_str_eq(src, key, "status") {
+                ns.status = scan_string_vec_lenient(src, mut cur, depth + 1u64)?
+            } else if (klen == 6u64 || klen == 0u64) && raw_str_eq(src, key, "events") {
+                ns.events = parse_events_array(src, mut cur, depth + 1u64)?
+            } else if (klen == 5u64 || klen == 0u64) && raw_str_eq(src, key, "links") {
+                ns.links = parse_links_array(src, mut cur, depth + 1u64)?
+            } else if (klen == 7u64 || klen == 0u64) && raw_str_eq(src, key, "remarks") {
+                ns.remarks = parse_notices_array(src, mut cur, depth + 1u64)?
+            } else if (klen == 8u64 || klen == 0u64) && raw_str_eq(src, key, "entities") {
+                ns.entities = parse_entities_array(src, mut cur, depth + 1u64)?
+            } else if (klen == 6u64 || klen == 0u64) && raw_str_eq(src, key, "port43") {
+                ns.port43 = .Some(scan_string(src, mut cur)?)
+            } else if (klen == 15u64 || klen == 0u64) && raw_str_eq(src, key, "rdapConformance") {
+                ns.rdap_conformance = scan_string_vec_lenient(src, mut cur, depth + 1u64)?
+            } else if (klen == 7u64 || klen == 0u64) && raw_str_eq(src, key, "notices") {
+                ns.notices = parse_notices_array(src, mut cur, depth + 1u64)?
+            } else if (klen == 4u64 || klen == 0u64) && raw_str_eq(src, key, "lang") {
+                ns.lang = .Some(scan_string(src, mut cur)?)
+            } else if (klen == 15u64 || klen == 0u64) && raw_str_eq(src, key, "objectClassName") {
+                let _ = scan_string_raw(src, mut cur)?
+            } else {
+                skip_value(src, mut cur, depth + 1u64)?
+            }
+        }
+        let sep: u8 = peek_byte(src, mut cur)?
+        if sep == 44u8 {
+            cur.pos += 1u64
+        } else if sep == 125u8 {
+            cur.pos += 1u64
+            return ns
+        } else {
+            fail .UnexpectedToken { at: cur.pos }
+        }
+    }
+    ns
+}
+
+/// Parse a JSON array of `Nameserver` objects.
+priv fn parse_nameservers_array(src: [u8], mut cur: JsonScanner, depth: u64) -> Vec<Nameserver> fails { RdapError } {
+    if depth >= MAX_DEPTH {
+        fail .DepthLimitExceeded { at: cur.pos }
+    }
+    expect_byte(src, mut cur, 91u8)?
+    let out: Vec<Nameserver> = []
+    if peek_byte(src, mut cur)? == 93u8 {
+        cur.pos += 1u64
+        return out
+    }
+    while true {
+        out.push(parse_nameserver_obj(src, mut cur, depth + 1u64)?)
+        let sep: u8 = peek_byte(src, mut cur)?
+        if sep == 44u8 {
+            cur.pos += 1u64
+        } else if sep == 93u8 {
+            cur.pos += 1u64
+            return out
+        } else {
+            fail .UnexpectedToken { at: cur.pos }
+        }
+    }
+    out
+}
+
+/// Parse an `Autnum` JSON object.
+priv fn parse_autnum_obj(src: [u8], mut cur: JsonScanner, depth: u64) -> Autnum fails { RdapError } {
+    if depth >= MAX_DEPTH {
+        fail .DepthLimitExceeded { at: cur.pos }
+    }
+    expect_byte(src, mut cur, 123u8)?
+    let a: Autnum = Autnum.new()
+    if peek_byte(src, mut cur)? == 125u8 {
+        cur.pos += 1u64
+        return a
+    }
+    while true {
+        let key: RawStrSpan = scan_string_raw(src, mut cur)?
+        expect_byte(src, mut cur, 58u8)?
+        if peek_byte(src, mut cur)? == 110u8 {
+            scan_null(src, mut cur)?
+        } else {
+            let klen: u64 = if !key.has_escape { key.span.len() } else { 0u64 }
+            if (klen == 6u64 || klen == 0u64) && raw_str_eq(src, key, "handle") {
+                a.handle = .Some(scan_stringish(src, mut cur)?)
+            } else if (klen == 11u64 || klen == 0u64) && raw_str_eq(src, key, "startAutnum") {
+                a.start_autnum = .Some(scan_u32_lenient(src, mut cur)?)
+            } else if (klen == 9u64 || klen == 0u64) && raw_str_eq(src, key, "endAutnum") {
+                a.end_autnum = .Some(scan_u32_lenient(src, mut cur)?)
+            } else if (klen == 4u64 || klen == 0u64) && raw_str_eq(src, key, "name") {
+                a.name = .Some(scan_stringish(src, mut cur)?)
+            } else if (klen == 4u64 || klen == 0u64) && raw_str_eq(src, key, "type") {
+                a.autnum_type = .Some(scan_stringish(src, mut cur)?)
+            } else if (klen == 7u64 || klen == 0u64) && raw_str_eq(src, key, "country") {
+                a.country = .Some(scan_stringish(src, mut cur)?)
+            } else if (klen == 6u64 || klen == 0u64) && raw_str_eq(src, key, "status") {
+                a.status = scan_string_vec_lenient(src, mut cur, depth + 1u64)?
+            } else if (klen == 6u64 || klen == 0u64) && raw_str_eq(src, key, "events") {
+                a.events = parse_events_array(src, mut cur, depth + 1u64)?
+            } else if (klen == 5u64 || klen == 0u64) && raw_str_eq(src, key, "links") {
+                a.links = parse_links_array(src, mut cur, depth + 1u64)?
+            } else if (klen == 7u64 || klen == 0u64) && raw_str_eq(src, key, "remarks") {
+                a.remarks = parse_notices_array(src, mut cur, depth + 1u64)?
+            } else if (klen == 8u64 || klen == 0u64) && raw_str_eq(src, key, "entities") {
+                a.entities = parse_entities_array(src, mut cur, depth + 1u64)?
+            } else if (klen == 6u64 || klen == 0u64) && raw_str_eq(src, key, "port43") {
+                a.port43 = .Some(scan_string(src, mut cur)?)
+            } else if (klen == 15u64 || klen == 0u64) && raw_str_eq(src, key, "rdapConformance") {
+                a.rdap_conformance = scan_string_vec_lenient(src, mut cur, depth + 1u64)?
+            } else if (klen == 7u64 || klen == 0u64) && raw_str_eq(src, key, "notices") {
+                a.notices = parse_notices_array(src, mut cur, depth + 1u64)?
+            } else if (klen == 4u64 || klen == 0u64) && raw_str_eq(src, key, "lang") {
+                a.lang = .Some(scan_string(src, mut cur)?)
+            } else if (klen == 15u64 || klen == 0u64) && raw_str_eq(src, key, "objectClassName") {
+                let _ = scan_string_raw(src, mut cur)?
+            } else {
+                skip_value(src, mut cur, depth + 1u64)?
+            }
+        }
+        let sep: u8 = peek_byte(src, mut cur)?
+        if sep == 44u8 {
+            cur.pos += 1u64
+        } else if sep == 125u8 {
+            cur.pos += 1u64
+            return a
+        } else {
+            fail .UnexpectedToken { at: cur.pos }
+        }
+    }
+    a
+}
+
+/// Parse a JSON array of `Autnum` objects.
+priv fn parse_autnums_array(src: [u8], mut cur: JsonScanner, depth: u64) -> Vec<Autnum> fails { RdapError } {
+    if depth >= MAX_DEPTH {
+        fail .DepthLimitExceeded { at: cur.pos }
+    }
+    expect_byte(src, mut cur, 91u8)?
+    let out: Vec<Autnum> = []
+    if peek_byte(src, mut cur)? == 93u8 {
+        cur.pos += 1u64
+        return out
+    }
+    while true {
+        out.push(parse_autnum_obj(src, mut cur, depth + 1u64)?)
+        let sep: u8 = peek_byte(src, mut cur)?
+        if sep == 44u8 {
+            cur.pos += 1u64
+        } else if sep == 93u8 {
+            cur.pos += 1u64
+            return out
+        } else {
+            fail .UnexpectedToken { at: cur.pos }
+        }
+    }
+    out
+}
+
+/// Parse an `IpNetwork` JSON object.
+priv fn parse_ip_network_obj(src: [u8], mut cur: JsonScanner, depth: u64) -> IpNetwork fails { RdapError } {
+    if depth >= MAX_DEPTH {
+        fail .DepthLimitExceeded { at: cur.pos }
+    }
+    expect_byte(src, mut cur, 123u8)?
+    let net: IpNetwork = IpNetwork.new()
+    if peek_byte(src, mut cur)? == 125u8 {
+        cur.pos += 1u64
+        return net
+    }
+    while true {
+        let key: RawStrSpan = scan_string_raw(src, mut cur)?
+        expect_byte(src, mut cur, 58u8)?
+        if peek_byte(src, mut cur)? == 110u8 {
+            scan_null(src, mut cur)?
+        } else {
+            let klen: u64 = if !key.has_escape { key.span.len() } else { 0u64 }
+            if (klen == 6u64 || klen == 0u64) && raw_str_eq(src, key, "handle") {
+                net.handle = .Some(scan_stringish(src, mut cur)?)
+            } else if (klen == 12u64 || klen == 0u64) && raw_str_eq(src, key, "startAddress") {
+                net.start_address = .Some(scan_string(src, mut cur)?)
+            } else if (klen == 10u64 || klen == 0u64) && raw_str_eq(src, key, "endAddress") {
+                net.end_address = .Some(scan_string(src, mut cur)?)
+            } else if (klen == 9u64 || klen == 0u64) && raw_str_eq(src, key, "ipVersion") {
+                net.ip_version = .Some(scan_stringish(src, mut cur)?)
+            } else if (klen == 4u64 || klen == 0u64) && raw_str_eq(src, key, "name") {
+                net.name = .Some(scan_stringish(src, mut cur)?)
+            } else if (klen == 4u64 || klen == 0u64) && raw_str_eq(src, key, "type") {
+                net.network_type = .Some(scan_stringish(src, mut cur)?)
+            } else if (klen == 7u64 || klen == 0u64) && raw_str_eq(src, key, "country") {
+                net.country = .Some(scan_stringish(src, mut cur)?)
+            } else if (klen == 12u64 || klen == 0u64) && raw_str_eq(src, key, "parentHandle") {
+                net.parent_handle = .Some(scan_stringish(src, mut cur)?)
+            } else if (klen == 11u64 || klen == 0u64) && raw_str_eq(src, key, "cidr0_cidrs") {
+                net.cidr0_cidrs = parse_cidr0_array(src, mut cur, depth + 1u64)?
+            } else if (klen == 6u64 || klen == 0u64) && raw_str_eq(src, key, "status") {
+                net.status = scan_string_vec_lenient(src, mut cur, depth + 1u64)?
+            } else if (klen == 6u64 || klen == 0u64) && raw_str_eq(src, key, "events") {
+                net.events = parse_events_array(src, mut cur, depth + 1u64)?
+            } else if (klen == 5u64 || klen == 0u64) && raw_str_eq(src, key, "links") {
+                net.links = parse_links_array(src, mut cur, depth + 1u64)?
+            } else if (klen == 7u64 || klen == 0u64) && raw_str_eq(src, key, "remarks") {
+                net.remarks = parse_notices_array(src, mut cur, depth + 1u64)?
+            } else if (klen == 8u64 || klen == 0u64) && raw_str_eq(src, key, "entities") {
+                net.entities = parse_entities_array(src, mut cur, depth + 1u64)?
+            } else if (klen == 6u64 || klen == 0u64) && raw_str_eq(src, key, "port43") {
+                net.port43 = .Some(scan_string(src, mut cur)?)
+            } else if (klen == 15u64 || klen == 0u64) && raw_str_eq(src, key, "rdapConformance") {
+                net.rdap_conformance = scan_string_vec_lenient(src, mut cur, depth + 1u64)?
+            } else if (klen == 7u64 || klen == 0u64) && raw_str_eq(src, key, "notices") {
+                net.notices = parse_notices_array(src, mut cur, depth + 1u64)?
+            } else if (klen == 4u64 || klen == 0u64) && raw_str_eq(src, key, "lang") {
+                net.lang = .Some(scan_string(src, mut cur)?)
+            } else if (klen == 15u64 || klen == 0u64) && raw_str_eq(src, key, "objectClassName") {
+                let _ = scan_string_raw(src, mut cur)?
+            } else {
+                skip_value(src, mut cur, depth + 1u64)?
+            }
+        }
+        let sep: u8 = peek_byte(src, mut cur)?
+        if sep == 44u8 {
+            cur.pos += 1u64
+        } else if sep == 125u8 {
+            cur.pos += 1u64
+            return net
+        } else {
+            fail .UnexpectedToken { at: cur.pos }
+        }
+    }
+    net
+}
+
+/// Parse a JSON array of `IpNetwork` objects.
+priv fn parse_ip_networks_array(src: [u8], mut cur: JsonScanner, depth: u64) -> Vec<IpNetwork> fails { RdapError } {
+    if depth >= MAX_DEPTH {
+        fail .DepthLimitExceeded { at: cur.pos }
+    }
+    expect_byte(src, mut cur, 91u8)?
+    let out: Vec<IpNetwork> = []
+    if peek_byte(src, mut cur)? == 93u8 {
+        cur.pos += 1u64
+        return out
+    }
+    while true {
+        out.push(parse_ip_network_obj(src, mut cur, depth + 1u64)?)
+        let sep: u8 = peek_byte(src, mut cur)?
+        if sep == 44u8 {
+            cur.pos += 1u64
+        } else if sep == 93u8 {
+            cur.pos += 1u64
+            return out
+        } else {
+            fail .UnexpectedToken { at: cur.pos }
+        }
+    }
+    out
+}
+
+/// Parse a `Domain` JSON object (used inside `domainSearchResults`).
+priv fn parse_domain_obj(src: [u8], mut cur: JsonScanner, depth: u64) -> Domain fails { RdapError } {
+    if depth >= MAX_DEPTH {
+        fail .DepthLimitExceeded { at: cur.pos }
+    }
+    expect_byte(src, mut cur, 123u8)?
+    let d: Domain = Domain.new()
+    if peek_byte(src, mut cur)? == 125u8 {
+        cur.pos += 1u64
+        return d
+    }
+    while true {
+        let key: RawStrSpan = scan_string_raw(src, mut cur)?
+        expect_byte(src, mut cur, 58u8)?
+        if peek_byte(src, mut cur)? == 110u8 {
+            scan_null(src, mut cur)?
+        } else {
+            let klen: u64 = if !key.has_escape { key.span.len() } else { 0u64 }
+            if (klen == 7u64 || klen == 0u64) && raw_str_eq(src, key, "ldhName") {
+                d.ldh_name = .Some(scan_string(src, mut cur)?)
+            } else if (klen == 6u64 || klen == 0u64) && raw_str_eq(src, key, "handle") {
+                d.handle = .Some(scan_stringish(src, mut cur)?)
+            } else if (klen == 11u64 || klen == 0u64) && raw_str_eq(src, key, "unicodeName") {
+                d.unicode_name = .Some(scan_string(src, mut cur)?)
+            } else if (klen == 8u64 || klen == 0u64) && raw_str_eq(src, key, "variants") {
+                d.variants = parse_variants_array(src, mut cur, depth + 1u64)?
+            } else if (klen == 11u64 || klen == 0u64) && raw_str_eq(src, key, "nameservers") {
+                d.nameservers = parse_nameservers_array(src, mut cur, depth + 1u64)?
+            } else if (klen == 9u64 || klen == 0u64) && raw_str_eq(src, key, "secureDNS") {
+                d.secure_dns = .Some(parse_secure_dns_obj(src, mut cur, depth + 1u64)?)
+            } else if (klen == 8u64 || klen == 0u64) && raw_str_eq(src, key, "entities") {
+                d.entities = parse_entities_array(src, mut cur, depth + 1u64)?
+            } else if (klen == 6u64 || klen == 0u64) && raw_str_eq(src, key, "status") {
+                d.status = scan_string_vec_lenient(src, mut cur, depth + 1u64)?
+            } else if (klen == 9u64 || klen == 0u64) && raw_str_eq(src, key, "publicIds") {
+                d.public_ids = parse_public_ids_array(src, mut cur, depth + 1u64)?
+            } else if (klen == 7u64 || klen == 0u64) && raw_str_eq(src, key, "remarks") {
+                d.remarks = parse_notices_array(src, mut cur, depth + 1u64)?
+            } else if (klen == 5u64 || klen == 0u64) && raw_str_eq(src, key, "links") {
+                d.links = parse_links_array(src, mut cur, depth + 1u64)?
+            } else if (klen == 6u64 || klen == 0u64) && raw_str_eq(src, key, "events") {
+                d.events = parse_events_array(src, mut cur, depth + 1u64)?
+            } else if (klen == 6u64 || klen == 0u64) && raw_str_eq(src, key, "port43") {
+                d.port43 = .Some(scan_string(src, mut cur)?)
+            } else if (klen == 7u64 || klen == 0u64) && raw_str_eq(src, key, "network") {
+                d.network = .Some(std.Box.new(parse_ip_network_obj(src, mut cur, depth + 1u64)?))
+            } else if (klen == 15u64 || klen == 0u64) && raw_str_eq(src, key, "rdapConformance") {
+                d.rdap_conformance = scan_string_vec_lenient(src, mut cur, depth + 1u64)?
+            } else if (klen == 7u64 || klen == 0u64) && raw_str_eq(src, key, "notices") {
+                d.notices = parse_notices_array(src, mut cur, depth + 1u64)?
+            } else if (klen == 4u64 || klen == 0u64) && raw_str_eq(src, key, "lang") {
+                d.lang = .Some(scan_string(src, mut cur)?)
+            } else if (klen == 15u64 || klen == 0u64) && raw_str_eq(src, key, "objectClassName") {
+                let _ = scan_string_raw(src, mut cur)?
+            } else {
+                skip_value(src, mut cur, depth + 1u64)?
+            }
+        }
+        let sep: u8 = peek_byte(src, mut cur)?
+        if sep == 44u8 {
+            cur.pos += 1u64
+        } else if sep == 125u8 {
+            cur.pos += 1u64
+            return d
+        } else {
+            fail .UnexpectedToken { at: cur.pos }
+        }
+    }
+    d
+}
+
+/// Parse a JSON array of `Domain` objects (`domainSearchResults`).
+priv fn parse_domains_array(src: [u8], mut cur: JsonScanner, depth: u64) -> Vec<Domain> fails { RdapError } {
+    if depth >= MAX_DEPTH {
+        fail .DepthLimitExceeded { at: cur.pos }
+    }
+    expect_byte(src, mut cur, 91u8)?
+    let out: Vec<Domain> = []
+    if peek_byte(src, mut cur)? == 93u8 {
+        cur.pos += 1u64
+        return out
+    }
+    while true {
+        out.push(parse_domain_obj(src, mut cur, depth + 1u64)?)
+        let sep: u8 = peek_byte(src, mut cur)?
+        if sep == 44u8 {
+            cur.pos += 1u64
+        } else if sep == 93u8 {
+            cur.pos += 1u64
+            return out
+        } else {
+            fail .UnexpectedToken { at: cur.pos }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Unified True Single-Pass Top-Level Response Parser
+// ---------------------------------------------------------------------------
+
+/// Parse any RFC 9083 RDAP JSON response from raw UTF-8 bytes in a single pass
+/// without building an intermediate `JsonValue` DOM.
+///
+/// Handles arbitrary top-level key order (including `"objectClassName"` at the
+/// end of the JSON object as emitted by ARIN RDAP servers).
+pub fn parse_response(src: [u8]) -> RdapResponse fails { RdapError } {
+    validate_json_utf8(src)?
+    let cur: JsonScanner = JsonScanner { pos: 0u64 }
+    expect_byte(src, mut cur, 123u8)?
+
+    if peek_byte(src, mut cur)? == 125u8 {
+        cur.pos += 1u64
+        ensure_eof(src, mut cur)?
+        fail .UnknownResponseType { at: 0u64 }
+    }
+
+    // Response kind discriminator:
+    // 0=unset, 1=Domain, 2=Entity, 3=Nameserver, 4=Autnum, 5=IpNetwork,
+    // 6=DomainSearch, 7=EntitySearch, 8=NameserverSearch
+    let kind_tag: u8 = 0u8
+    let has_notices: bool = false
+
+    // Common fields (empty Vecs allocate 0 bytes on the heap)
+    let rdap_conformance: Vec<str> = []
+    let notices: Vec<NoticeOrRemark> = []
+    let lang: Option<str> = .None
+
+    // ObjectCommon fields
+    let handle: Option<str> = .None
+    let status: Vec<str> = []
+    let remarks: Vec<NoticeOrRemark> = []
+    let links: Vec<Link> = []
+    let events: Vec<Event> = []
+    let port43: Option<str> = .None
+    let entities: Vec<Entity> = []
+
+    // Shared object-specific fields (zero type collisions across all 10 classes)
+    let ldh_name: Option<str> = .None
+    let unicode_name: Option<str> = .None
+    let public_ids: Vec<PublicId> = []
+    let name: Option<str> = .None
+    let obj_type: Option<str> = .None
+    let country: Option<str> = .None
+
+    // Domain-only
+    let variants: Vec<Variant> = []
+    let nameservers: Vec<Nameserver> = []
+    let secure_dns: Option<SecureDns> = .None
+    let network: Option<std.Box<IpNetwork>> = .None
+
+    // Entity-only
+    let vcard: Option<JCard> = .None
+    let roles: Vec<str> = []
+    let as_event_actor: Vec<Event> = []
+    let networks: Vec<IpNetwork> = []
+    let autnums: Vec<Autnum> = []
+
+    // Nameserver-only
+    let ip_addresses: Option<IpAddresses> = .None
+
+    // Autnum-only
+    let start_autnum: Option<u32> = .None
+    let end_autnum: Option<u32> = .None
+
+    // IpNetwork-only
+    let start_address: Option<str> = .None
+    let end_address: Option<str> = .None
+    let ip_version: Option<str> = .None
+    let parent_handle: Option<str> = .None
+    let cidr0_cidrs: Vec<Cidr0Cidr> = []
+
+    // Search results
+    let domain_results: Vec<Domain> = []
+    let entity_results: Vec<Entity> = []
+    let nameserver_results: Vec<Nameserver> = []
+
+    // ErrorResponse-only
+    let error_code: Option<u16> = .None
+    let title: Option<str> = .None
+    let description: Vec<str> = []
+
+    while true {
+        let key_at: u64 = cur.pos
+        let key: RawStrSpan = scan_string_raw(src, mut cur)?
+        expect_byte(src, mut cur, 58u8)?
+
+        if peek_byte(src, mut cur)? == 110u8 {
+            scan_null(src, mut cur)?
+        } else {
+            let klen: u64 = if !key.has_escape { key.span.len() } else { 0u64 }
+            if (klen == 15u64 || klen == 0u64) && raw_str_eq(src, key, "objectClassName") {
+                let val: RawStrSpan = scan_string_raw(src, mut cur)?
+                if raw_str_eq(src, val, "domain") {
+                    kind_tag = 1u8
+                } else if raw_str_eq(src, val, "entity") {
+                    kind_tag = 2u8
+                } else if raw_str_eq(src, val, "nameserver") {
+                    kind_tag = 3u8
+                } else if raw_str_eq(src, val, "autnum") {
+                    kind_tag = 4u8
+                } else if raw_str_eq(src, val, "ip network") {
+                    kind_tag = 5u8
+                } else {
+                    fail .UnknownObjectClass { at: key_at }
+                }
+            } else if (klen == 15u64 || klen == 0u64) && raw_str_eq(src, key, "rdapConformance") {
+                rdap_conformance = scan_string_vec_lenient(src, mut cur, 1u64)?
+            } else if (klen == 6u64 || klen == 0u64) && raw_str_eq(src, key, "handle") {
+                handle = .Some(scan_stringish(src, mut cur)?)
+            } else if (klen == 7u64 || klen == 0u64) && raw_str_eq(src, key, "ldhName") {
+                ldh_name = .Some(scan_string(src, mut cur)?)
+            } else if (klen == 6u64 || klen == 0u64) && raw_str_eq(src, key, "events") {
+                events = parse_events_array(src, mut cur, 1u64)?
+            } else if (klen == 5u64 || klen == 0u64) && raw_str_eq(src, key, "links") {
+                links = parse_links_array(src, mut cur, 1u64)?
+            } else if (klen == 6u64 || klen == 0u64) && raw_str_eq(src, key, "status") {
+                status = scan_string_vec_lenient(src, mut cur, 1u64)?
+            } else if (klen == 8u64 || klen == 0u64) && raw_str_eq(src, key, "entities") {
+                entities = parse_entities_array(src, mut cur, 1u64)?
+            } else if (klen == 7u64 || klen == 0u64) && raw_str_eq(src, key, "notices") {
+                has_notices = true
+                notices = parse_notices_array(src, mut cur, 1u64)?
+            } else if (klen == 7u64 || klen == 0u64) && raw_str_eq(src, key, "remarks") {
+                remarks = parse_notices_array(src, mut cur, 1u64)?
+            } else if (klen == 11u64 || klen == 0u64) && raw_str_eq(src, key, "nameservers") {
+                nameservers = parse_nameservers_array(src, mut cur, 1u64)?
+            } else if (klen == 9u64 || klen == 0u64) && raw_str_eq(src, key, "secureDNS") {
+                secure_dns = .Some(parse_secure_dns_obj(src, mut cur, 1u64)?)
+            } else if (klen == 10u64 || klen == 0u64) && raw_str_eq(src, key, "vcardArray") {
+                vcard = .Some(parse_jcard(src, mut cur, 1u64)?)
+            } else if (klen == 5u64 || klen == 0u64) && raw_str_eq(src, key, "roles") {
+                roles = scan_string_vec_lenient(src, mut cur, 1u64)?
+            } else if (klen == 6u64 || klen == 0u64) && raw_str_eq(src, key, "port43") {
+                port43 = .Some(scan_string(src, mut cur)?)
+            } else if (klen == 9u64 || klen == 0u64) && raw_str_eq(src, key, "publicIds") {
+                public_ids = parse_public_ids_array(src, mut cur, 1u64)?
+            } else if (klen == 11u64 || klen == 0u64) && raw_str_eq(src, key, "unicodeName") {
+                unicode_name = .Some(scan_string(src, mut cur)?)
+            } else if (klen == 11u64 || klen == 0u64) && raw_str_eq(src, key, "ipAddresses") {
+                ip_addresses = .Some(parse_ip_addresses_obj(src, mut cur, 1u64)?)
+            } else if (klen == 12u64 || klen == 0u64) && raw_str_eq(src, key, "startAddress") {
+                start_address = .Some(scan_string(src, mut cur)?)
+            } else if (klen == 10u64 || klen == 0u64) && raw_str_eq(src, key, "endAddress") {
+                end_address = .Some(scan_string(src, mut cur)?)
+            } else if (klen == 9u64 || klen == 0u64) && raw_str_eq(src, key, "ipVersion") {
+                ip_version = .Some(scan_stringish(src, mut cur)?)
+            } else if (klen == 11u64 || klen == 0u64) && raw_str_eq(src, key, "cidr0_cidrs") {
+                cidr0_cidrs = parse_cidr0_array(src, mut cur, 1u64)?
+            } else if (klen == 12u64 || klen == 0u64) && raw_str_eq(src, key, "parentHandle") {
+                parent_handle = .Some(scan_stringish(src, mut cur)?)
+            } else if (klen == 11u64 || klen == 0u64) && raw_str_eq(src, key, "startAutnum") {
+                start_autnum = .Some(scan_u32_lenient(src, mut cur)?)
+            } else if (klen == 9u64 || klen == 0u64) && raw_str_eq(src, key, "endAutnum") {
+                end_autnum = .Some(scan_u32_lenient(src, mut cur)?)
+            } else if (klen == 4u64 || klen == 0u64) && raw_str_eq(src, key, "name") {
+                name = .Some(scan_stringish(src, mut cur)?)
+            } else if (klen == 4u64 || klen == 0u64) && raw_str_eq(src, key, "type") {
+                obj_type = .Some(scan_stringish(src, mut cur)?)
+            } else if (klen == 7u64 || klen == 0u64) && raw_str_eq(src, key, "country") {
+                country = .Some(scan_stringish(src, mut cur)?)
+            } else if (klen == 8u64 || klen == 0u64) && raw_str_eq(src, key, "variants") {
+                variants = parse_variants_array(src, mut cur, 1u64)?
+            } else if (klen == 7u64 || klen == 0u64) && raw_str_eq(src, key, "network") {
+                network = .Some(std.Box.new(parse_ip_network_obj(src, mut cur, 1u64)?))
+            } else if (klen == 12u64 || klen == 0u64) && raw_str_eq(src, key, "asEventActor") {
+                as_event_actor = parse_events_array(src, mut cur, 1u64)?
+            } else if (klen == 8u64 || klen == 0u64) && raw_str_eq(src, key, "networks") {
+                networks = parse_ip_networks_array(src, mut cur, 1u64)?
+            } else if (klen == 7u64 || klen == 0u64) && raw_str_eq(src, key, "autnums") {
+                autnums = parse_autnums_array(src, mut cur, 1u64)?
+            } else if (klen == 4u64 || klen == 0u64) && raw_str_eq(src, key, "lang") {
+                lang = .Some(scan_string(src, mut cur)?)
+            } else if (klen == 9u64 || klen == 0u64) && raw_str_eq(src, key, "errorCode") {
+                error_code = .Some(scan_u16_lenient(src, mut cur)?)
+            } else if (klen == 5u64 || klen == 0u64) && raw_str_eq(src, key, "title") {
+                title = .Some(scan_stringish(src, mut cur)?)
+            } else if (klen == 11u64 || klen == 0u64) && raw_str_eq(src, key, "description") {
+                description = scan_string_vec_lenient(src, mut cur, 1u64)?
+            } else if (klen == 19u64 || klen == 0u64) && raw_str_eq(src, key, "domainSearchResults") {
+                if kind_tag == 0u8 { kind_tag = 6u8 }
+                domain_results = parse_domains_array(src, mut cur, 1u64)?
+            } else if (klen == 19u64 || klen == 0u64) && raw_str_eq(src, key, "entitySearchResults") {
+                if kind_tag == 0u8 { kind_tag = 7u8 }
+                entity_results = parse_entities_array(src, mut cur, 1u64)?
+            } else if (klen == 23u64 || klen == 0u64) && raw_str_eq(src, key, "nameserverSearchResults") {
+                if kind_tag == 0u8 { kind_tag = 8u8 }
+                nameserver_results = parse_nameservers_array(src, mut cur, 1u64)?
+            } else {
+                skip_value(src, mut cur, 1u64)?
+            }
+        }
+
+        let sep: u8 = peek_byte(src, mut cur)?
+        if sep == 44u8 {
+            cur.pos += 1u64
+        } else if sep == 125u8 {
+            cur.pos += 1u64
+            break
+        } else {
+            fail .UnexpectedToken { at: cur.pos }
+        }
+    }
+
+    ensure_eof(src, mut cur)?
+
+    if kind_tag == 1u8 {
+        return .Domain(Domain {
+            rdap_conformance,
+            notices,
+            lang,
+            handle,
+            ldh_name,
+            unicode_name,
+            variants,
+            nameservers,
+            secure_dns,
+            entities,
+            status,
+            public_ids,
+            remarks,
+            links,
+            events,
+            port43,
+            network,
+        })
+    }
+    if kind_tag == 2u8 {
+        return .Entity(Entity {
+            rdap_conformance,
+            notices,
+            lang,
+            handle,
+            vcard,
+            roles,
+            public_ids,
+            entities,
+            remarks,
+            links,
+            events,
+            as_event_actor,
+            status,
+            port43,
+            networks,
+            autnums,
+        })
+    }
+    if kind_tag == 3u8 {
+        return .Nameserver(Nameserver {
+            rdap_conformance,
+            notices,
+            lang,
+            handle,
+            ldh_name,
+            unicode_name,
+            ip_addresses,
+            entities,
+            status,
+            remarks,
+            links,
+            events,
+            port43,
+        })
+    }
+    if kind_tag == 4u8 {
+        return .Autnum(Autnum {
+            rdap_conformance,
+            notices,
+            lang,
+            handle,
+            start_autnum,
+            end_autnum,
+            name,
+            autnum_type: obj_type,
+            status,
+            country,
+            entities,
+            remarks,
+            links,
+            events,
+            port43,
+        })
+    }
+    if kind_tag == 5u8 {
+        return .IpNetwork(IpNetwork {
+            rdap_conformance,
+            notices,
+            lang,
+            handle,
+            start_address,
+            end_address,
+            ip_version,
+            name,
+            network_type: obj_type,
+            country,
+            parent_handle,
+            cidr0_cidrs,
+            entities,
+            status,
+            remarks,
+            links,
+            events,
+            port43,
+        })
+    }
+    if kind_tag == 6u8 {
+        return .DomainSearchResults(DomainSearchResults {
+            rdap_conformance,
+            notices,
+            lang,
+            results: domain_results,
+        })
+    }
+    if kind_tag == 7u8 {
+        return .EntitySearchResults(EntitySearchResults {
+            rdap_conformance,
+            notices,
+            lang,
+            results: entity_results,
+        })
+    }
+    if kind_tag == 8u8 {
+        return .NameserverSearchResults(NameserverSearchResults {
+            rdap_conformance,
+            notices,
+            lang,
+            results: nameserver_results,
+        })
+    }
+    if error_code is .Some(code) {
+        return .ErrorResponse(ErrorResponse {
+            rdap_conformance,
+            notices,
+            lang,
+            error_code: code,
+            title,
+            description,
+        })
+    }
+    if has_notices {
+        return .Help(Help {
+            rdap_conformance,
+            notices,
+            lang,
+        })
+    }
+    fail .UnknownResponseType { at: 0u64 }
+}
+
+/// Convenience wrapper to parse an RDAP JSON response from a `str` / `view str`.
+pub fn parse_response_str(s: str) -> RdapResponse fails { RdapError } {
+    let bs: [u8] = s
+    parse_response(bs)?
+}
+
+/// Parse a standalone RFC 9083 `Domain` JSON response.
+pub fn parse_domain(src: [u8]) -> Domain fails { RdapError } {
+    match parse_response(src)? {
+        .Domain(d) => d,
+        _ => fail .WrongJsonType { at: 0u64 },
+    }
+}
+
+/// Parse a standalone RFC 9083 `Entity` JSON response.
+pub fn parse_entity(src: [u8]) -> Entity fails { RdapError } {
+    match parse_response(src)? {
+        .Entity(e) => e,
+        _ => fail .WrongJsonType { at: 0u64 },
+    }
+}
+
+/// Parse a standalone RFC 9083 `Nameserver` JSON response.
+pub fn parse_nameserver(src: [u8]) -> Nameserver fails { RdapError } {
+    match parse_response(src)? {
+        .Nameserver(ns) => ns,
+        _ => fail .WrongJsonType { at: 0u64 },
+    }
+}
+
+/// Parse a standalone RFC 9083 `Autnum` JSON response.
+pub fn parse_autnum(src: [u8]) -> Autnum fails { RdapError } {
+    match parse_response(src)? {
+        .Autnum(a) => a,
+        _ => fail .WrongJsonType { at: 0u64 },
+    }
+}
+
+/// Parse a standalone RFC 9083 `IpNetwork` JSON response.
+pub fn parse_ip_network(src: [u8]) -> IpNetwork fails { RdapError } {
+    match parse_response(src)? {
+        .IpNetwork(net) => net,
+        _ => fail .WrongJsonType { at: 0u64 },
+    }
+}

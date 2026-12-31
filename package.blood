@@ -1,0 +1,18 @@
+/// Pure Blood RFC 9083 / RFC 9082 / RFC 7480–7484 ICANN RDAP (Registration Data
+/// Access Protocol) codec over raw UTF-8 `[u8]` byte slices and `view str`:
+/// purpose-built SIMD streaming JSON scanner, complete RFC 9083 data model
+/// (`Domain`, `Entity`, `Nameserver`, `Autnum`, `IpNetwork` + `cidr0_cidrs`,
+/// `DomainSearchResults`, `EntitySearchResults`, `NameserverSearchResults`,
+/// `ErrorResponse`, `Help`), complete RFC 7095 jCard (`vcardArray`) parser &
+/// accessors, zero-allocation `RdapSummaryScanner` (`@budget(max_heap_allocs: 0)`),
+/// RFC 9082 query path parser/builder with RFC 3986 percent-encoding, RFC 9083
+/// conformance validator, and canonical JSON writer 100% interoperable with
+/// upstream `icann-rdap-common`. Zero capabilities (`caps: []`), zero `unsafe`,
+/// zero external services, zero external dependencies, compatible with Native LLVM,
+/// BIR VM, and freestanding `wasm32-unknown-unknown`.
+Package {
+    name: "rdap_wire"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

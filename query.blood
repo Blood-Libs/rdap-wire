@@ -1,0 +1,369 @@
+/// RFC 9082 Registration Data Access Protocol (RDAP) Query Path Parser,
+/// Builder, URL Joiner, and RFC 3986 Percent-Encoding Codec.
+///
+/// Covers all RFC 9082 lookup and search paths:
+/// - `/domain/{name}`
+/// - `/ip/{address}` and `/ip/{address}/{prefix}`
+/// - `/autnum/{number}`
+/// - `/entity/{handle}`
+/// - `/nameserver/{name}`
+/// - `/domains?name=...`, `/domains?nsLdhName=...`, `/domains?nsIp=...`
+/// - `/nameservers?name=...`, `/nameservers?ip=...`
+/// - `/entities?fn=...`, `/entities?handle=...`
+/// - `/help`
+namespace rdap_wire
+
+/// RFC 9082 §3.2.1 domain search query parameter key.
+@derive(Copy, Eq, Show)
+pub enum DomainSearchParam {
+    Name
+    NsLdhName
+    NsIp
+}
+
+/// RFC 9082 §3.2.2 nameserver search query parameter key.
+@derive(Copy, Eq, Show)
+pub enum NameserverSearchParam {
+    Name
+    Ip
+}
+
+/// RFC 9082 §3.2.3 entity search query parameter key.
+@derive(Copy, Eq, Show)
+pub enum EntitySearchParam {
+    Fn
+    Handle
+}
+
+/// Structured RFC 9082 RDAP query representation.
+@derive(Eq, Show)
+pub enum RdapQuery {
+    /// `/domain/{name}`
+    Domain { pub name: str }
+    /// `/ip/{address}` or `/ip/{address}/{prefix_len}`
+    Ip { pub address: str, pub prefix_len: Option<u8> }
+    /// `/autnum/{number}`
+    Autnum { pub number: u32 }
+    /// `/entity/{handle}`
+    Entity { pub handle: str }
+    /// `/nameserver/{name}`
+    Nameserver { pub name: str }
+    /// `/domains?name=...` | `nsLdhName=...` | `nsIp=...`
+    DomainSearch { pub param: DomainSearchParam, pub pattern: str }
+    /// `/nameservers?name=...` | `ip=...`
+    NameserverSearch { pub param: NameserverSearchParam, pub pattern: str }
+    /// `/entities?fn=...` | `handle=...`
+    EntitySearch { pub param: EntitySearchParam, pub pattern: str }
+    /// `/help`
+    Help
+}
+
+/// True if `b` is an RFC 3986 unreserved character (`ALPHA / DIGIT / "-" / "." / "_" / "~"`).
+@inline(always)
+priv fn is_unreserved(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 45u8
+        || b == 46u8
+        || b == 95u8
+        || b == 126u8
+}
+
+/// Encode a 4-bit nibble `0..=15` as uppercase ASCII hex (`'0'..'9'`, `'A'..'F'`).
+@inline(always)
+priv fn hex_upper(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 55u8 + n }
+}
+
+/// RFC 3986 percent-encode a string for safe embedding in an RDAP path segment
+/// or query value (preserving unreserved bytes plus optional `:`/`*` when requested).
+priv fn percent_encode_impl(s: str, allow_colon: bool, allow_star: bool) -> str {
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = bs[i]
+        if is_unreserved(c) || (allow_colon && c == 58u8) || (allow_star && c == 42u8) {
+            out.push_byte(c)
+        } else {
+            out.push_byte(37u8)
+            out.push_byte(hex_upper((c >> 4u8) & 15u8))
+            out.push_byte(hex_upper(c & 15u8))
+        }
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+/// Percent-encode a string per RFC 3986 (unreserved characters kept unencoded).
+pub fn percent_encode(s: str) -> str {
+    percent_encode_impl(s, false, false)
+}
+
+/// Percent-decode a UTF-8 string, rejecting truncated or non-hex `%XX` sequences
+/// and invalid resulting UTF-8.
+pub fn percent_decode(s: str) -> str fails { RdapError } {
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    // Fast path: no '%' present
+    if std.bytes.find_byte(bs, 0u64, n, 37u8) == n {
+        return s.clone()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = bs[i]
+        if c == 37u8 {
+            if i + 2u64 >= n {
+                fail .InvalidPercentEncoding { at: i }
+            }
+            let hi: u8 = decode_hex_nibble(bs[i + 1u64], i + 1u64) catch {
+                RdapError.InvalidEscape { at } => fail .InvalidPercentEncoding { at },
+                _ => fail .InvalidPercentEncoding { at: i },
+            }
+            let lo: u8 = decode_hex_nibble(bs[i + 2u64], i + 2u64) catch {
+                RdapError.InvalidEscape { at } => fail .InvalidPercentEncoding { at },
+                _ => fail .InvalidPercentEncoding { at: i },
+            }
+            out.push_byte((hi << 4u8) | lo)
+            i += 3u64
+        } else {
+            out.push_byte(c)
+            i += 1u64
+        }
+    }
+    out.into_str() catch {
+        std.Malformed { .. } => fail .InvalidUtf8 { at: 0u64 },
+    }
+}
+
+/// Format an `RdapQuery` into its canonical RFC 9082 path (always starting with `/`).
+pub fn format_query_path(q: RdapQuery) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(48u64)
+    match q {
+        .Domain { name } => {
+            out.push_str("/domain/")
+            out.push_str(percent_encode_impl(name, false, false))
+        }
+        .Ip { address, prefix_len } => {
+            out.push_str("/ip/")
+            out.push_str(percent_encode_impl(address, true, false))
+            if prefix_len is .Some(plen) {
+                out.push_byte(47u8)
+                out.push_u64(plen.to_u64())
+            }
+        }
+        .Autnum { number } => {
+            out.push_str("/autnum/")
+            out.push_u64(number.to_u64())
+        }
+        .Entity { handle } => {
+            out.push_str("/entity/")
+            out.push_str(percent_encode_impl(handle, false, false))
+        }
+        .Nameserver { name } => {
+            out.push_str("/nameserver/")
+            out.push_str(percent_encode_impl(name, false, false))
+        }
+        .DomainSearch { param, pattern } => {
+            out.push_str("/domains?")
+            match param {
+                .Name => out.push_str("name="),
+                .NsLdhName => out.push_str("nsLdhName="),
+                .NsIp => out.push_str("nsIp="),
+            }
+            out.push_str(percent_encode_impl(pattern, true, true))
+        }
+        .NameserverSearch { param, pattern } => {
+            out.push_str("/nameservers?")
+            match param {
+                .Name => out.push_str("name="),
+                .Ip => out.push_str("ip="),
+            }
+            out.push_str(percent_encode_impl(pattern, true, true))
+        }
+        .EntitySearch { param, pattern } => {
+            out.push_str("/entities?")
+            match param {
+                .Fn => out.push_str("fn="),
+                .Handle => out.push_str("handle="),
+            }
+            out.push_str(percent_encode_impl(pattern, false, true))
+        }
+        .Help => {
+            out.push_str("/help")
+        }
+    }
+    out.into_str() catch {
+        std.Malformed { .. } => "/help",
+    }
+}
+
+/// Join a base RDAP server URL (e.g. `"https://rdap.verisign.com/com/v1/"`)
+/// with an `RdapQuery`, trimming any trailing slash on `base_url`.
+pub fn build_query_url(base_url: str, q: RdapQuery) -> str {
+    let bs: [u8] = base_url
+    let end: u64 = bs.len()
+    while end > 0u64 && bs[end - 1u64] == 47u8 {
+        end -= 1u64
+    }
+    let path: str = format_query_path(q)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(end + path.len())
+    out.push_bytes(bs[0u64..end])
+    out.push_str(path)
+    out.into_str() catch {
+        std.Malformed { .. } => path,
+    }
+}
+
+/// Slice a UTF-8 byte slice range into a decoded `str`.
+priv fn slice_to_str(bs: [u8], s: u64, e: u64) -> str fails { RdapError } {
+    std.text.from_utf8_slice(bs[s..e]) catch {
+        std.Malformed { .. } => fail .InvalidUtf8 { at: s },
+    }
+}
+
+/// Parse an RFC 9082 query path (with or without leading `/`, e.g. `"/domain/example.com"`,
+/// `"/ip/2001:db8::/32"`, `"/autnum/13335"`, `"/domains?name=ex*.com"`, `"/help"`).
+pub fn parse_query_path(path: str) -> RdapQuery fails { RdapError } {
+    let bs: [u8] = path
+    let n: u64 = bs.len()
+    if n == 0u64 {
+        fail .InvalidQuery { at: 0u64 }
+    }
+    let start: u64 = if bs[0u64] == 47u8 { 1u64 } else { 0u64 }
+    if start >= n {
+        fail .InvalidQuery { at: 0u64 }
+    }
+
+    // Split path vs optional query string at '?'
+    let qmark: u64 = std.bytes.find_byte(bs, start, n, 63u8)
+    let path_end: u64 = qmark
+    let has_query: bool = qmark < n
+
+    // First segment up to '/' or path_end
+    let slash1: u64 = std.bytes.find_byte(bs, start, path_end, 47u8)
+    let seg0: ByteSpan = ByteSpan.new(start, slash1)
+
+    if seg0.eq_str(bs, "help") {
+        if slash1 < path_end || has_query {
+            fail .InvalidQuery { at: slash1 }
+        }
+        return .Help
+    }
+
+    if has_query {
+        // Search query: /domains?..., /nameservers?..., /entities?...
+        if slash1 < path_end {
+            fail .InvalidQuery { at: slash1 }
+        }
+        let qstart: u64 = qmark + 1u64
+        let eq: u64 = std.bytes.find_byte(bs, qstart, n, 61u8)
+        if eq >= n || eq == qstart || eq + 1u64 >= n {
+            fail .InvalidQuery { at: qstart }
+        }
+        // Reject extra '&' parameters
+        if std.bytes.find_byte(bs, eq + 1u64, n, 38u8) < n {
+            fail .InvalidQuery { at: eq + 1u64 }
+        }
+        let pkey: ByteSpan = ByteSpan.new(qstart, eq)
+        let raw_val: str = slice_to_str(bs, eq + 1u64, n)?
+        let pattern: str = percent_decode(raw_val)?
+        if pattern.is_empty() {
+            fail .InvalidQuery { at: eq + 1u64 }
+        }
+        if seg0.eq_str(bs, "domains") {
+            if pkey.eq_str(bs, "name") {
+                return .DomainSearch { param: .Name, pattern }
+            }
+            if pkey.eq_str(bs, "nsLdhName") {
+                return .DomainSearch { param: .NsLdhName, pattern }
+            }
+            if pkey.eq_str(bs, "nsIp") {
+                return .DomainSearch { param: .NsIp, pattern }
+            }
+            fail .InvalidQuery { at: qstart }
+        }
+        if seg0.eq_str(bs, "nameservers") {
+            if pkey.eq_str(bs, "name") {
+                return .NameserverSearch { param: .Name, pattern }
+            }
+            if pkey.eq_str(bs, "ip") {
+                return .NameserverSearch { param: .Ip, pattern }
+            }
+            fail .InvalidQuery { at: qstart }
+        }
+        if seg0.eq_str(bs, "entities") {
+            if pkey.eq_str(bs, "fn") {
+                return .EntitySearch { param: .Fn, pattern }
+            }
+            if pkey.eq_str(bs, "handle") {
+                return .EntitySearch { param: .Handle, pattern }
+            }
+            fail .InvalidQuery { at: qstart }
+        }
+        fail .InvalidQuery { at: start }
+    }
+
+    // Lookup query: must have `/<type>/<arg>`
+    if slash1 >= path_end || slash1 + 1u64 >= path_end {
+        fail .InvalidQuery { at: start }
+    }
+    let arg_start: u64 = slash1 + 1u64
+    let slash2: u64 = std.bytes.find_byte(bs, arg_start, path_end, 47u8)
+
+    if seg0.eq_str(bs, "ip") {
+        let addr_raw: str = slice_to_str(bs, arg_start, slash2)?
+        let address: str = percent_decode(addr_raw)?
+        if address.is_empty() {
+            fail .InvalidQuery { at: arg_start }
+        }
+        let is_v6: bool = std.bytes.find_byte(bs, arg_start, slash2, 58u8) < slash2
+        if slash2 < path_end {
+            let pstart: u64 = slash2 + 1u64
+            if pstart >= path_end || std.bytes.find_byte(bs, pstart, path_end, 47u8) < path_end {
+                fail .InvalidQuery { at: pstart }
+            }
+            let pv: u64 = parse_u64_ascii(bs[pstart..path_end], pstart)?
+            let max_bits: u64 = if is_v6 { 128u64 } else { 32u64 }
+            if pv > max_bits {
+                fail .InvalidQuery { at: pstart }
+            }
+            return .Ip { address, prefix_len: .Some(pv.to_u8()) }
+        }
+        return .Ip { address, prefix_len: .None }
+    }
+
+    // Non-IP lookups cannot have a second '/'
+    if slash2 < path_end {
+        fail .InvalidQuery { at: slash2 }
+    }
+
+    if seg0.eq_str(bs, "autnum") {
+        let v: u64 = parse_u64_ascii(bs[arg_start..path_end], arg_start)?
+        if v > 4294967295u64 {
+            fail .IntegerOverflow { at: arg_start }
+        }
+        return .Autnum { number: v.to_u32() }
+    }
+
+    let arg_raw: str = slice_to_str(bs, arg_start, path_end)?
+    let arg: str = percent_decode(arg_raw)?
+    if arg.is_empty() {
+        fail .InvalidQuery { at: arg_start }
+    }
+
+    if seg0.eq_str(bs, "domain") {
+        return .Domain { name: arg }
+    }
+    if seg0.eq_str(bs, "entity") {
+        return .Entity { handle: arg }
+    }
+    if seg0.eq_str(bs, "nameserver") {
+        return .Nameserver { name: arg }
+    }
+
+    fail .InvalidQuery { at: start }
+}

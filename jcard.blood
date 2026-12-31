@@ -1,0 +1,581 @@
+/// Complete RFC 7095 jCard (`vcardArray`) data model, direct streaming parser,
+/// structured contact accessors, and canonical serializer for RFC 9083 RDAP entities.
+///
+/// Format: `["vcard", [[name, params, value_type, value, ...], ...]]`
+///
+/// Provides fast, direct access to `version`, `fn`, `kind`, `org`, `email`, `tel`,
+/// `adr` (both the 7-component structured array and `label`/`cc` parameters),
+/// `contact-uri`, `title`, `role`, `lang`, and `url` without intermediate `JsonValue` trees.
+namespace rdap_wire
+
+/// A single parameter in a jCard property's parameter object (`{"type": ["work", "voice"]}`).
+@derive(Eq, Show)
+pub struct JCardParam {
+    /// Parameter name (e.g. `"type"`, `"pref"`, `"label"`, `"cc"`).
+    pub name: str
+    /// Parameter values (single string stored as 1-element `Vec`; array stored verbatim).
+    pub values: Vec<str>
+    /// True if the parameter was originally encoded as a JSON array rather than a single string.
+    pub is_array: bool
+}
+
+/// Typed value of a jCard property (`prop[3]`).
+@derive(Eq, Show)
+pub enum JCardValue {
+    /// Single text/URI/timestamp/language-tag string value.
+    Text(str)
+    /// Structured array of text components (e.g. `adr` 7-tuple, `n` 5-tuple, `org`).
+    TextList(Vec<str>)
+    /// Boolean property value.
+    Bool(bool)
+    /// Integer property value.
+    Int(i64)
+    /// Null or unrecognized placeholder value.
+    Null
+}
+
+/// One jCard property entry `[name, params, value_type, value]`.
+@derive(Eq, Show)
+pub struct JCardProperty {
+    /// Lowercase property name (e.g. `"version"`, `"fn"`, `"org"`, `"email"`, `"tel"`, `"adr"`, `"kind"`, `"contact-uri"`).
+    pub name: str
+    /// Property parameters from `prop[1]`.
+    pub params: Vec<JCardParam>
+    /// RFC 7095 value type string from `prop[2]` (e.g. `"text"`, `"uri"`, `"language-tag"`).
+    pub value_type: str
+    /// Primary property value from `prop[3]`.
+    pub value: JCardValue
+}
+
+/// Complete RFC 7095 jCard (`["vcard", [properties...]]`).
+@derive(Eq, Show)
+pub struct JCard {
+    /// Ordered list of vCard properties.
+    pub properties: Vec<JCardProperty>
+}
+
+/// Structured postal address extracted from an RFC 7095 `adr` property.
+@derive(Eq, Show)
+pub struct PostalAddress {
+    /// Unstructured multiline address from the `"label"` parameter, if present.
+    pub label: Option<str>
+    /// Post office box (`adr[0]`).
+    pub po_box: str
+    /// Extended address / suite (`adr[1]`).
+    pub extended: str
+    /// Street address (`adr[2]`).
+    pub street: str
+    /// Locality / city (`adr[3]`).
+    pub locality: str
+    /// Region / state / province (`adr[4]`).
+    pub region_name: str
+    /// Postal / ZIP code (`adr[5]`).
+    pub postal_code: str
+    /// Country name (`adr[6]`).
+    pub country: str
+    /// ISO 3166-1 alpha-2 country code from `"cc"` parameter, if present.
+    pub country_code: Option<str>
+}
+
+/// Construct a single-value `JCardParam`.
+pub fn JCardParam.single(name: str, value: str) -> JCardParam {
+    let vs: Vec<str> = Vec.with_capacity<str>(1u64)
+    vs.push(value.clone())
+    JCardParam { name: name.clone(), values: vs, is_array: false }
+}
+
+/// Construct an array-valued `JCardParam`.
+pub fn JCardParam.many(name: str, move values: Vec<str>) -> JCardParam {
+    JCardParam { name: name.clone(), values, is_array: true }
+}
+
+/// Construct a simple text `JCardProperty` with empty parameters.
+pub fn JCardProperty.text(name: str, value: str) -> JCardProperty {
+    JCardProperty {
+        name: name.clone(),
+        params: [],
+        value_type: "text",
+        value: .Text(value.clone()),
+    }
+}
+
+/// Construct a URI `JCardProperty` with parameters.
+pub fn JCardProperty.uri(name: str, move params: Vec<JCardParam>, value: str) -> JCardProperty {
+    JCardProperty {
+        name: name.clone(),
+        params,
+        value_type: "uri",
+        value: .Text(value.clone()),
+    }
+}
+
+/// Look up the first parameter value matching `key` (case-insensitive) on a property.
+pub fn JCardProperty.param(prop: JCardProperty, key: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < prop.params.len() {
+        let p: JCardParam = prop.params[i]
+        if str_eq_ignore_ascii_case(p.name, key) && p.values.len() > 0u64 {
+            return .Some(p.values[0u64].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Construct an empty `JCard`.
+pub fn JCard.new() -> JCard {
+    JCard { properties: [] }
+}
+
+/// Construct a standard vCard 4.0 `JCard` initialized with `["version", {}, "text", "4.0"]`.
+pub fn JCard.v4() -> JCard {
+    let props: Vec<JCardProperty> = Vec.with_capacity<JCardProperty>(4u64)
+    props.push(JCardProperty.text("version", "4.0"))
+    JCard { properties: props }
+}
+
+/// Append a property to `JCard`.
+pub fn JCard.push(mut jc: JCard, move prop: JCardProperty) {
+    jc.properties.push(move prop)
+}
+
+/// Return the first text value for property `name` (ASCII case-insensitive).
+pub fn JCard.first_text(jc: JCard, name: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < jc.properties.len() {
+        let p: JCardProperty = jc.properties[i]
+        if str_eq_ignore_ascii_case(p.name, name) {
+            if p.value is .Text(s) {
+                return .Some(s.clone())
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Return all text values for property `name` (ASCII case-insensitive).
+pub fn JCard.all_texts(jc: JCard, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < jc.properties.len() {
+        let p: JCardProperty = jc.properties[i]
+        if str_eq_ignore_ascii_case(p.name, name) {
+            if p.value is .Text(s) {
+                out.push(s.clone())
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Return the vCard `version` property (typically `"4.0"`).
+pub fn JCard.version(jc: JCard) -> Option<str> {
+    jc.first_text("version")
+}
+
+/// Return the formatted name (`fn`) property.
+pub fn JCard.fn_name(jc: JCard) -> Option<str> {
+    jc.first_text("fn")
+}
+
+/// Return the entity `kind` (`"individual"`, `"org"`, `"group"`, etc.).
+pub fn JCard.kind(jc: JCard) -> Option<str> {
+    jc.first_text("kind")
+}
+
+/// Return the first organization (`org`) string value.
+pub fn JCard.org(jc: JCard) -> Option<str> {
+    jc.first_text("org")
+}
+
+/// Return all organization (`org`) string values.
+pub fn JCard.orgs(jc: JCard) -> Vec<str> {
+    jc.all_texts("org")
+}
+
+/// Return the first `email` address.
+pub fn JCard.email(jc: JCard) -> Option<str> {
+    jc.first_text("email")
+}
+
+/// Return all `email` addresses.
+pub fn JCard.emails(jc: JCard) -> Vec<str> {
+    jc.all_texts("email")
+}
+
+/// Return the first `tel` phone number/URI.
+pub fn JCard.tel(jc: JCard) -> Option<str> {
+    jc.first_text("tel")
+}
+
+/// Return all `tel` phone numbers/URIs.
+pub fn JCard.tels(jc: JCard) -> Vec<str> {
+    jc.all_texts("tel")
+}
+
+/// Return the first `contact-uri` property.
+pub fn JCard.contact_uri(jc: JCard) -> Option<str> {
+    jc.first_text("contact-uri")
+}
+
+/// Return all `contact-uri` properties.
+pub fn JCard.contact_uris(jc: JCard) -> Vec<str> {
+    jc.all_texts("contact-uri")
+}
+
+/// Return the first `title` property.
+pub fn JCard.title(jc: JCard) -> Option<str> {
+    jc.first_text("title")
+}
+
+/// Return the first `role` property.
+pub fn JCard.role(jc: JCard) -> Option<str> {
+    jc.first_text("role")
+}
+
+/// Return the first `lang` property.
+pub fn JCard.lang(jc: JCard) -> Option<str> {
+    jc.first_text("lang")
+}
+
+/// Return the first `url` property.
+pub fn JCard.url(jc: JCard) -> Option<str> {
+    jc.first_text("url")
+}
+
+/// Extract a single `PostalAddress` from an `adr` property.
+priv fn extract_postal_address(prop: JCardProperty) -> PostalAddress {
+    let label: Option<str> = prop.param("label")
+    let cc: Option<str> = prop.param("cc")
+    let po_box: str = ""
+    let extended: str = ""
+    let street: str = ""
+    let locality: str = ""
+    let region_name: str = ""
+    let postal_code: str = ""
+    let country: str = ""
+    match prop.value {
+        .TextList(parts) => {
+            if parts.len() > 0u64 { po_box = parts[0u64].clone() }
+            if parts.len() > 1u64 { extended = parts[1u64].clone() }
+            if parts.len() > 2u64 { street = parts[2u64].clone() }
+            if parts.len() > 3u64 { locality = parts[3u64].clone() }
+            if parts.len() > 4u64 { region_name = parts[4u64].clone() }
+            if parts.len() > 5u64 { postal_code = parts[5u64].clone() }
+            if parts.len() > 6u64 { country = parts[6u64].clone() }
+        }
+        .Text(s) => {
+            street = s.clone()
+        }
+        .Bool(_) | .Int(_) | .Null => ()
+    }
+    PostalAddress {
+        label,
+        po_box,
+        extended,
+        street,
+        locality,
+        region_name,
+        postal_code,
+        country,
+        country_code: cc,
+    }
+}
+
+/// Return the first postal address (`adr`), if present.
+pub fn JCard.adr(jc: JCard) -> Option<PostalAddress> {
+    let i: u64 = 0u64
+    while i < jc.properties.len() {
+        let p: JCardProperty = jc.properties[i]
+        if str_eq_ignore_ascii_case(p.name, "adr") {
+            return .Some(extract_postal_address(p))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Return all postal addresses (`adr`) in order.
+pub fn JCard.adrs(jc: JCard) -> Vec<PostalAddress> {
+    let out: Vec<PostalAddress> = []
+    let i: u64 = 0u64
+    while i < jc.properties.len() {
+        let p: JCardProperty = jc.properties[i]
+        if str_eq_ignore_ascii_case(p.name, "adr") {
+            out.push(extract_postal_address(p))
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Return true if the jCard contains at least one semantic contact field beyond `"version"`.
+pub fn JCard.has_contact_data(jc: JCard) -> bool {
+    let i: u64 = 0u64
+    while i < jc.properties.len() {
+        let p: JCardProperty = jc.properties[i]
+        if !str_eq_ignore_ascii_case(p.name, "version") {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Direct Streaming jCard Parser (zero intermediate JsonValue DOM)
+// ---------------------------------------------------------------------------
+
+/// Parse the parameter object `prop[1]` (`{ ... }`) of a jCard property.
+priv fn parse_jcard_params(src: [u8], mut cur: JsonScanner, depth: u64) -> Vec<JCardParam> fails { RdapError } {
+    if depth >= MAX_DEPTH {
+        fail .DepthLimitExceeded { at: cur.pos }
+    }
+    expect_byte(src, mut cur, 123u8)?
+    let params: Vec<JCardParam> = []
+    if peek_byte(src, mut cur)? == 125u8 {
+        cur.pos += 1u64
+        return params
+    }
+    while true {
+        let pname: str = scan_string(src, mut cur)?
+        expect_byte(src, mut cur, 58u8)?
+        let vb: u8 = peek_byte(src, mut cur)?
+        if vb == 91u8 {
+            cur.pos += 1u64
+            let vals: Vec<str> = []
+            if peek_byte(src, mut cur)? != 93u8 {
+                while true {
+                    vals.push(scan_stringish(src, mut cur)?)
+                    let sep: u8 = peek_byte(src, mut cur)?
+                    if sep == 44u8 {
+                        cur.pos += 1u64
+                    } else if sep == 93u8 {
+                        cur.pos += 1u64
+                        break
+                    } else {
+                        fail .UnexpectedToken { at: cur.pos }
+                    }
+                }
+            } else {
+                cur.pos += 1u64
+            }
+            params.push(JCardParam { name: pname, values: vals, is_array: true })
+        } else if vb == 34u8 || vb == 116u8 || vb == 102u8 || vb == 45u8 || (vb >= 48u8 && vb <= 57u8) {
+            let v: str = scan_stringish(src, mut cur)?
+            params.push(JCardParam.single(pname, v))
+        } else {
+            skip_value(src, mut cur, depth + 1u64)?
+        }
+        let sep: u8 = peek_byte(src, mut cur)?
+        if sep == 44u8 {
+            cur.pos += 1u64
+        } else if sep == 125u8 {
+            cur.pos += 1u64
+            return params
+        } else {
+            fail .UnexpectedToken { at: cur.pos }
+        }
+    }
+    params
+}
+
+/// Parse a jCard property value `prop[3]`, supporting strings, nested string arrays
+/// (flattening sub-arrays like multi-line street components in `adr[2]`), bools, ints, and null.
+priv fn parse_jcard_value(src: [u8], mut cur: JsonScanner, depth: u64) -> JCardValue fails { RdapError } {
+    if depth >= MAX_DEPTH {
+        fail .DepthLimitExceeded { at: cur.pos }
+    }
+    let b: u8 = peek_byte(src, mut cur)?
+    if b == 34u8 {
+        return .Text(scan_string(src, mut cur)?)
+    }
+    if b == 91u8 {
+        cur.pos += 1u64
+        let items: Vec<str> = []
+        if peek_byte(src, mut cur)? == 93u8 {
+            cur.pos += 1u64
+            return .TextList(items)
+        }
+        while true {
+            let eb: u8 = peek_byte(src, mut cur)?
+            if eb == 34u8 {
+                items.push(scan_string(src, mut cur)?)
+            } else if eb == 91u8 {
+                // Sub-array (e.g., multi-line street in adr[2] or multiple org units)
+                let joined: std.bytes.Bytes = std.bytes.Bytes.new()
+                cur.pos += 1u64
+                let first: bool = true
+                if peek_byte(src, mut cur)? != 93u8 {
+                    while true {
+                        let s: str = scan_stringish(src, mut cur)?
+                        if !first {
+                            joined.push_byte(44u8)
+                        }
+                        joined.push_str(s)
+                        first = false
+                        let sep2: u8 = peek_byte(src, mut cur)?
+                        if sep2 == 44u8 {
+                            cur.pos += 1u64
+                        } else if sep2 == 93u8 {
+                            cur.pos += 1u64
+                            break
+                        } else {
+                            fail .UnexpectedToken { at: cur.pos }
+                        }
+                    }
+                } else {
+                    cur.pos += 1u64
+                }
+                let s_joined: str = joined.into_str_lossy()
+                items.push(s_joined)
+            } else if eb == 110u8 {
+                scan_null(src, mut cur)?
+                items.push("")
+            } else {
+                items.push(scan_stringish(src, mut cur)?)
+            }
+            let sep: u8 = peek_byte(src, mut cur)?
+            if sep == 44u8 {
+                cur.pos += 1u64
+            } else if sep == 93u8 {
+                cur.pos += 1u64
+                return .TextList(items)
+            } else {
+                fail .UnexpectedToken { at: cur.pos }
+            }
+        }
+        return .TextList(items)
+    }
+    if b == 116u8 || b == 102u8 {
+        return .Bool(scan_bool(src, mut cur)?)
+    }
+    if b == 110u8 {
+        scan_null(src, mut cur)?
+        return .Null
+    }
+    if b == 45u8 || (b >= 48u8 && b <= 57u8) {
+        let sp: ByteSpan = scan_number_span(src, mut cur)?
+        let sub: [u8] = src[sp.start..sp.end]
+        // Try integer parse; fallback to Text for floating point
+        let has_dot: bool = std.bytes.find_byte2(src, sp.start, sp.end, 46u8, 101u8) < sp.end
+            || std.bytes.find_byte(src, sp.start, sp.end, 69u8) < sp.end
+        if !has_dot {
+            let neg: bool = src[sp.start] == 45u8
+            let dstart: u64 = if neg { sp.start + 1u64 } else { sp.start }
+            let mag: u64 = parse_u64_ascii(src[dstart..sp.end], dstart)?
+            if neg {
+                if mag <= 9223372036854775807u64 {
+                    return .Int(-(mag.to_i64()))
+                }
+            } else if mag <= 9223372036854775807u64 {
+                return .Int(mag.to_i64())
+            }
+        }
+        let s: str = std.text.from_utf8_slice(sub) catch {
+            std.Malformed { .. } => fail .InvalidUtf8 { at: sp.start },
+        }
+        return .Text(s)
+    }
+    skip_value(src, mut cur, depth + 1u64)?
+    .Null
+}
+
+/// Parse one jCard property tuple `[name, params, value_type, value, ...]`.
+priv fn parse_jcard_property(src: [u8], mut cur: JsonScanner, depth: u64) -> JCardProperty fails { RdapError } {
+    if depth >= MAX_DEPTH {
+        fail .DepthLimitExceeded { at: cur.pos }
+    }
+    let start_at: u64 = cur.pos
+    expect_byte(src, mut cur, 91u8)?
+    // [0]: property name
+    let name: str = scan_string(src, mut cur)?
+    expect_byte(src, mut cur, 44u8)?
+    // [1]: parameters object
+    let params: Vec<JCardParam> = parse_jcard_params(src, mut cur, depth + 1u64)?
+    expect_byte(src, mut cur, 44u8)?
+    // [2]: value type string
+    let value_type: str = scan_string(src, mut cur)?
+    expect_byte(src, mut cur, 44u8)?
+    // [3]: primary value
+    let value: JCardValue = parse_jcard_value(src, mut cur, depth + 1u64)?
+    // Optional extra multi-values (RFC 7095 §3.3.1.2)
+    let sep: u8 = peek_byte(src, mut cur)?
+    if sep == 44u8 {
+        // Multi-valued property: upgrade Text into TextList if extra string values follow
+        let extras: Vec<str> = []
+        match value {
+            .Text(s) => extras.push(s),
+            .TextList(vs) => {
+                let k: u64 = 0u64
+                while k < vs.len() {
+                    extras.push(vs[k].clone())
+                    k += 1u64
+                }
+            }
+            .Bool(_) | .Int(_) | .Null => ()
+        }
+        while sep == 44u8 {
+            cur.pos += 1u64
+            let eb: u8 = peek_byte(src, mut cur)?
+            if eb == 34u8 {
+                extras.push(scan_string(src, mut cur)?)
+            } else {
+                skip_value(src, mut cur, depth + 1u64)?
+            }
+            sep = peek_byte(src, mut cur)?
+        }
+        if sep != 93u8 {
+            fail .InvalidVCard { at: start_at }
+        }
+        cur.pos += 1u64
+        return JCardProperty {
+            name,
+            params,
+            value_type,
+            value: .TextList(extras),
+        }
+    }
+    if sep != 93u8 {
+        fail .InvalidVCard { at: cur.pos }
+    }
+    cur.pos += 1u64
+    JCardProperty { name, params, value_type, value }
+}
+
+/// Parse an RFC 7095 `vcardArray`: `["vcard", [[name, params, type, val], ...]]`.
+pub fn parse_jcard(src: [u8], mut cur: JsonScanner, depth: u64) -> JCard fails { RdapError } {
+    if depth >= MAX_DEPTH {
+        fail .DepthLimitExceeded { at: cur.pos }
+    }
+    let start_at: u64 = cur.pos
+    expect_byte(src, mut cur, 91u8)?
+    // First element MUST be "vcard" (ASCII case-insensitive per upstream)
+    let tag: RawStrSpan = scan_string_raw(src, mut cur)?
+    if !tag.span.eq_ignore_ascii_case_str(src, "vcard") {
+        fail .InvalidVCard { at: start_at }
+    }
+    expect_byte(src, mut cur, 44u8)?
+    expect_byte(src, mut cur, 91u8)?
+    let props: Vec<JCardProperty> = []
+    if peek_byte(src, mut cur)? != 93u8 {
+        while true {
+            props.push(parse_jcard_property(src, mut cur, depth + 2u64)?)
+            let sep: u8 = peek_byte(src, mut cur)?
+            if sep == 44u8 {
+                cur.pos += 1u64
+            } else if sep == 93u8 {
+                cur.pos += 1u64
+                break
+            } else {
+                fail .InvalidVCard { at: cur.pos }
+            }
+        }
+    } else {
+        cur.pos += 1u64
+    }
+    expect_byte(src, mut cur, 93u8)?
+    JCard { properties: props }
+}

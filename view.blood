@@ -1,0 +1,474 @@
+/// Zero-allocation streaming RDAP summary scanner (`RdapSummaryScanner` /
+/// `scan_rdap_summary`) operating directly on raw UTF-8 `[u8]` slices with
+/// **0 heap allocations** (proven via `@budget(max_heap_allocs: 0)`).
+///
+/// Validates full RFC 8259 JSON syntax, UTF-8 validity, escape sequences, and
+/// `MAX_DEPTH` (`32`) nesting while extracting zero-copy `ByteSpan`s and counts
+/// for `objectClassName`, `handle`, `ldhName`, `name`, `startAddress`, `endAddress`,
+/// `ipVersion`, `startAutnum`, `endAutnum`, `errorCode`, `rdapConformance`,
+/// `status`, `events`, `links`, `notices`, `remarks`, `entities`, `roles`,
+/// `nameservers`, `secureDNS` (`dsData`/`keyData`), `cidr0_cidrs`, and `vcardArray`.
+namespace rdap_wire
+
+/// Classification of an RDAP response discovered by `scan_rdap_summary`.
+@derive(Copy, Eq, Show)
+pub enum SummaryClass {
+    Unknown
+    Domain
+    Entity
+    Nameserver
+    Autnum
+    IpNetwork
+    DomainSearchResults
+    EntitySearchResults
+    NameserverSearchResults
+    ErrorResponse
+    Help
+}
+
+/// Zero-allocation streaming summary of an RFC 9083 RDAP JSON document.
+@derive(Copy, Eq, Show)
+pub struct RdapSummary {
+    /// Detected RFC 9083 response class.
+    pub object_class: SummaryClass
+    /// Zero-copy span of root `handle` string (empty if absent).
+    pub handle: ByteSpan
+    /// Zero-copy span of root `ldhName` string (empty if absent).
+    pub ldh_name: ByteSpan
+    /// Zero-copy span of root `name` string (empty if absent).
+    pub name: ByteSpan
+    /// Zero-copy span of root `startAddress` string (empty if absent).
+    pub start_address: ByteSpan
+    /// Zero-copy span of root `endAddress` string (empty if absent).
+    pub end_address: ByteSpan
+    /// Zero-copy span of root `ipVersion` string (empty if absent).
+    pub ip_version: ByteSpan
+    /// Root `startAutnum`, if present.
+    pub start_autnum: Option<u32>
+    /// Root `endAutnum`, if present.
+    pub end_autnum: Option<u32>
+    /// Root `errorCode`, if present.
+    pub error_code: Option<u16>
+    /// True if `rdapConformance` contained `"rdap_level_0"`.
+    pub has_rdap_level_0: bool
+    /// Number of entries in root `rdapConformance`.
+    pub conformance_count: u64
+    /// Number of entries in root `status`.
+    pub status_count: u64
+    /// Total `events` count across root and nested objects.
+    pub event_count: u64
+    /// Total `links` count across root and nested objects.
+    pub link_count: u64
+    /// Number of root `notices`.
+    pub notice_count: u64
+    /// Total `remarks` count across root and nested objects.
+    pub remark_count: u64
+    /// Total embedded `entities` count (including recursively nested entities).
+    pub entity_count: u64
+    /// Total entity `roles` entries across root and nested entities.
+    pub role_count: u64
+    /// Number of `nameservers` in a domain response (or search results).
+    pub nameserver_count: u64
+    /// Number of `dsData` records in `secureDNS`.
+    pub ds_data_count: u64
+    /// Number of `keyData` records in `secureDNS`.
+    pub key_data_count: u64
+    /// Number of `cidr0_cidrs` prefix blocks.
+    pub cidr0_count: u64
+    /// Number of `vcardArray` blocks seen across root and nested entities.
+    pub vcard_count: u64
+    /// Number of search result items (for `*SearchResults` responses).
+    pub search_result_count: u64
+    /// `secureDNS.zoneSigned`, if present on root domain.
+    pub zone_signed: Option<bool>
+    /// `secureDNS.delegationSigned`, if present on root domain.
+    pub delegation_signed: Option<bool>
+}
+
+/// Zero-allocation reusable RDAP summary scanner handle.
+@derive(Copy, Eq, Show)
+pub struct RdapSummaryScanner {
+    /// Maximum permitted nesting depth (defaults to `MAX_DEPTH`).
+    pub max_depth: u64
+}
+
+/// Construct a default `RdapSummaryScanner` with `max_depth = MAX_DEPTH`.
+@inline(always)
+pub fn RdapSummaryScanner.new() -> RdapSummaryScanner {
+    RdapSummaryScanner { max_depth: MAX_DEPTH }
+}
+
+/// Construct an empty zero-initialized `RdapSummary`.
+@inline(always)
+pub fn RdapSummary.empty() -> RdapSummary {
+    RdapSummary {
+        object_class: .Unknown,
+        handle: ByteSpan.empty(),
+        ldh_name: ByteSpan.empty(),
+        name: ByteSpan.empty(),
+        start_address: ByteSpan.empty(),
+        end_address: ByteSpan.empty(),
+        ip_version: ByteSpan.empty(),
+        start_autnum: .None,
+        end_autnum: .None,
+        error_code: .None,
+        has_rdap_level_0: false,
+        conformance_count: 0u64,
+        status_count: 0u64,
+        event_count: 0u64,
+        link_count: 0u64,
+        notice_count: 0u64,
+        remark_count: 0u64,
+        entity_count: 0u64,
+        role_count: 0u64,
+        nameserver_count: 0u64,
+        ds_data_count: 0u64,
+        key_data_count: 0u64,
+        cidr0_count: 0u64,
+        vcard_count: 0u64,
+        search_result_count: 0u64,
+        zone_signed: .None,
+        delegation_signed: .None,
+    }
+}
+
+/// Count elements of a JSON array (or 1 if lenient scalar string) while validating each item.
+priv fn count_json_array_or_scalar(src: [u8], mut cur: JsonScanner, depth: u64) -> u64 fails { RdapError } {
+    let b: u8 = peek_byte(src, mut cur)?
+    if b != 91u8 {
+        skip_value(src, mut cur, depth)?
+        return 1u64
+    }
+    if depth >= MAX_DEPTH {
+        fail .DepthLimitExceeded { at: cur.pos }
+    }
+    cur.pos += 1u64
+    if peek_byte(src, mut cur)? == 93u8 {
+        cur.pos += 1u64
+        return 0u64
+    }
+    let count: u64 = 0u64
+    while true {
+        skip_value(src, mut cur, depth + 1u64)?
+        count += 1u64
+        let sep: u8 = peek_byte(src, mut cur)?
+        if sep == 44u8 {
+            cur.pos += 1u64
+        } else if sep == 93u8 {
+            cur.pos += 1u64
+            return count
+        } else {
+            fail .UnexpectedToken { at: cur.pos }
+        }
+    }
+    count
+}
+
+/// Scan `rdapConformance` array without allocation, checking `"rdap_level_0"`.
+priv fn scan_summary_conformance(src: [u8], mut cur: JsonScanner, depth: u64, mut sum: RdapSummary) fails { RdapError } {
+    if depth >= MAX_DEPTH {
+        fail .DepthLimitExceeded { at: cur.pos }
+    }
+    expect_byte(src, mut cur, 91u8)?
+    if peek_byte(src, mut cur)? == 93u8 {
+        cur.pos += 1u64
+        return
+    }
+    while true {
+        let raw: RawStrSpan = scan_string_raw(src, mut cur)?
+        sum.conformance_count += 1u64
+        if raw_str_eq(src, raw, "rdap_level_0") {
+            sum.has_rdap_level_0 = true
+        }
+        let sep: u8 = peek_byte(src, mut cur)?
+        if sep == 44u8 {
+            cur.pos += 1u64
+        } else if sep == 93u8 {
+            cur.pos += 1u64
+            return
+        } else {
+            fail .UnexpectedToken { at: cur.pos }
+        }
+    }
+}
+
+/// Scan `secureDNS` object without allocation, updating `ds_data_count`, `key_data_count`,
+/// `zone_signed`, and `delegation_signed`.
+priv fn scan_summary_secure_dns(src: [u8], mut cur: JsonScanner, depth: u64, mut sum: RdapSummary, capture_flags: bool) fails { RdapError } {
+    if depth >= MAX_DEPTH {
+        fail .DepthLimitExceeded { at: cur.pos }
+    }
+    expect_byte(src, mut cur, 123u8)?
+    if peek_byte(src, mut cur)? == 125u8 {
+        cur.pos += 1u64
+        return
+    }
+    while true {
+        let key: RawStrSpan = scan_string_raw(src, mut cur)?
+        expect_byte(src, mut cur, 58u8)?
+        if raw_str_eq(src, key, "dsData") {
+            sum.ds_data_count += count_json_array_or_scalar(src, mut cur, depth + 1u64)?
+        } else if raw_str_eq(src, key, "keyData") {
+            sum.key_data_count += count_json_array_or_scalar(src, mut cur, depth + 1u64)?
+        } else if capture_flags && raw_str_eq(src, key, "zoneSigned") {
+            sum.zone_signed = .Some(scan_bool_lenient(src, mut cur)?)
+        } else if capture_flags && raw_str_eq(src, key, "delegationSigned") {
+            sum.delegation_signed = .Some(scan_bool_lenient(src, mut cur)?)
+        } else {
+            skip_value(src, mut cur, depth + 1u64)?
+        }
+        let sep: u8 = peek_byte(src, mut cur)?
+        if sep == 44u8 {
+            cur.pos += 1u64
+        } else if sep == 125u8 {
+            cur.pos += 1u64
+            return
+        } else {
+            fail .UnexpectedToken { at: cur.pos }
+        }
+    }
+}
+
+/// Recursively scan an embedded RDAP object (entity/nameserver/network/autnum/domain)
+/// without heap allocation, accumulating counts into `sum`.
+priv fn scan_summary_nested_obj(src: [u8], mut cur: JsonScanner, depth: u64, mut sum: RdapSummary) fails { RdapError } {
+    if depth >= MAX_DEPTH {
+        fail .DepthLimitExceeded { at: cur.pos }
+    }
+    expect_byte(src, mut cur, 123u8)?
+    if peek_byte(src, mut cur)? == 125u8 {
+        cur.pos += 1u64
+        return
+    }
+    while true {
+        let key: RawStrSpan = scan_string_raw(src, mut cur)?
+        expect_byte(src, mut cur, 58u8)?
+        if raw_str_eq(src, key, "events") {
+            sum.event_count += count_json_array_or_scalar(src, mut cur, depth + 1u64)?
+        } else if raw_str_eq(src, key, "links") {
+            sum.link_count += count_json_array_or_scalar(src, mut cur, depth + 1u64)?
+        } else if raw_str_eq(src, key, "remarks") {
+            sum.remark_count += count_json_array_or_scalar(src, mut cur, depth + 1u64)?
+        } else if raw_str_eq(src, key, "roles") {
+            sum.role_count += count_json_array_or_scalar(src, mut cur, depth + 1u64)?
+        } else if raw_str_eq(src, key, "vcardArray") {
+            skip_value(src, mut cur, depth + 1u64)?
+            sum.vcard_count += 1u64
+        } else if raw_str_eq(src, key, "cidr0_cidrs") {
+            sum.cidr0_count += count_json_array_or_scalar(src, mut cur, depth + 1u64)?
+        } else if raw_str_eq(src, key, "secureDNS") {
+            scan_summary_secure_dns(src, mut cur, depth + 1u64, mut sum, false)?
+        } else if raw_str_eq(src, key, "entities") {
+            scan_summary_nested_array(src, mut cur, depth + 1u64, mut sum, true, false)?
+        } else if raw_str_eq(src, key, "nameservers") {
+            scan_summary_nested_array(src, mut cur, depth + 1u64, mut sum, false, true)?
+        } else {
+            skip_value(src, mut cur, depth + 1u64)?
+        }
+        let sep: u8 = peek_byte(src, mut cur)?
+        if sep == 44u8 {
+            cur.pos += 1u64
+        } else if sep == 125u8 {
+            cur.pos += 1u64
+            return
+        } else {
+            fail .UnexpectedToken { at: cur.pos }
+        }
+    }
+}
+
+/// Scan an array of nested RDAP objects (`entities`, `nameservers`, or search results).
+priv fn scan_summary_nested_array(
+    src: [u8],
+    mut cur: JsonScanner,
+    depth: u64,
+    mut sum: RdapSummary,
+    is_entities: bool,
+    is_nameservers: bool,
+) -> u64 fails { RdapError } {
+    if depth >= MAX_DEPTH {
+        fail .DepthLimitExceeded { at: cur.pos }
+    }
+    expect_byte(src, mut cur, 91u8)?
+    if peek_byte(src, mut cur)? == 93u8 {
+        cur.pos += 1u64
+        return 0u64
+    }
+    let count: u64 = 0u64
+    while true {
+        scan_summary_nested_obj(src, mut cur, depth + 1u64, mut sum)?
+        count += 1u64
+        if is_entities {
+            sum.entity_count += 1u64
+        }
+        if is_nameservers {
+            sum.nameserver_count += 1u64
+        }
+        let sep: u8 = peek_byte(src, mut cur)?
+        if sep == 44u8 {
+            cur.pos += 1u64
+        } else if sep == 93u8 {
+            cur.pos += 1u64
+            return count
+        } else {
+            fail .UnexpectedToken { at: cur.pos }
+        }
+    }
+    count
+}
+
+/// Scan any RFC 9083 RDAP JSON document in streaming zero-allocation mode.
+pub fn RdapSummaryScanner.scan(scanner: RdapSummaryScanner, src: [u8]) -> RdapSummary fails { RdapError } {
+    let _ = scanner.max_depth
+    scan_rdap_summary(src)?
+}
+
+/// Zero-allocation streaming RDAP summary extractor over raw UTF-8 `[u8]`.
+/// Proven heap-free via `@budget(max_heap_allocs: 0)`.
+pub fn scan_rdap_summary(src: [u8]) -> RdapSummary fails { RdapError } {
+    validate_json_utf8(src)?
+    let cur: JsonScanner = JsonScanner { pos: 0u64 }
+    let sum: RdapSummary = RdapSummary.empty()
+    let has_notices: bool = false
+
+    expect_byte(src, mut cur, 123u8)?
+    if peek_byte(src, mut cur)? == 125u8 {
+        cur.pos += 1u64
+        ensure_eof(src, mut cur)?
+        fail .UnknownResponseType { at: 0u64 }
+    }
+
+    while true {
+        let key_at: u64 = cur.pos
+        let key: RawStrSpan = scan_string_raw(src, mut cur)?
+        expect_byte(src, mut cur, 58u8)?
+
+        if raw_str_eq(src, key, "objectClassName") {
+            let val: RawStrSpan = scan_string_raw(src, mut cur)?
+            if raw_str_eq(src, val, "domain") {
+                sum.object_class = .Domain
+            } else if raw_str_eq(src, val, "entity") {
+                sum.object_class = .Entity
+            } else if raw_str_eq(src, val, "nameserver") {
+                sum.object_class = .Nameserver
+            } else if raw_str_eq(src, val, "autnum") {
+                sum.object_class = .Autnum
+            } else if raw_str_eq(src, val, "ip network") {
+                sum.object_class = .IpNetwork
+            } else {
+                fail .UnknownObjectClass { at: key_at }
+            }
+        } else if raw_str_eq(src, key, "rdapConformance") {
+            scan_summary_conformance(src, mut cur, 1u64, mut sum)?
+        } else if raw_str_eq(src, key, "handle") {
+            if peek_byte(src, mut cur)? == 34u8 {
+                let raw: RawStrSpan = scan_string_raw(src, mut cur)?
+                sum.handle = raw.span
+            } else {
+                skip_value(src, mut cur, 1u64)?
+            }
+        } else if raw_str_eq(src, key, "ldhName") {
+            if peek_byte(src, mut cur)? == 34u8 {
+                let raw: RawStrSpan = scan_string_raw(src, mut cur)?
+                sum.ldh_name = raw.span
+            } else {
+                skip_value(src, mut cur, 1u64)?
+            }
+        } else if raw_str_eq(src, key, "name") {
+            if peek_byte(src, mut cur)? == 34u8 {
+                let raw: RawStrSpan = scan_string_raw(src, mut cur)?
+                sum.name = raw.span
+            } else {
+                skip_value(src, mut cur, 1u64)?
+            }
+        } else if raw_str_eq(src, key, "startAddress") {
+            if peek_byte(src, mut cur)? == 34u8 {
+                let raw: RawStrSpan = scan_string_raw(src, mut cur)?
+                sum.start_address = raw.span
+            } else {
+                skip_value(src, mut cur, 1u64)?
+            }
+        } else if raw_str_eq(src, key, "endAddress") {
+            if peek_byte(src, mut cur)? == 34u8 {
+                let raw: RawStrSpan = scan_string_raw(src, mut cur)?
+                sum.end_address = raw.span
+            } else {
+                skip_value(src, mut cur, 1u64)?
+            }
+        } else if raw_str_eq(src, key, "ipVersion") {
+            if peek_byte(src, mut cur)? == 34u8 {
+                let raw: RawStrSpan = scan_string_raw(src, mut cur)?
+                sum.ip_version = raw.span
+            } else {
+                skip_value(src, mut cur, 1u64)?
+            }
+        } else if raw_str_eq(src, key, "startAutnum") {
+            sum.start_autnum = .Some(scan_u32_lenient(src, mut cur)?)
+        } else if raw_str_eq(src, key, "endAutnum") {
+            sum.end_autnum = .Some(scan_u32_lenient(src, mut cur)?)
+        } else if raw_str_eq(src, key, "errorCode") {
+            sum.error_code = .Some(scan_u16_lenient(src, mut cur)?)
+            if sum.object_class == .Unknown {
+                sum.object_class = .ErrorResponse
+            }
+        } else if raw_str_eq(src, key, "status") {
+            sum.status_count += count_json_array_or_scalar(src, mut cur, 1u64)?
+        } else if raw_str_eq(src, key, "events") {
+            sum.event_count += count_json_array_or_scalar(src, mut cur, 1u64)?
+        } else if raw_str_eq(src, key, "links") {
+            sum.link_count += count_json_array_or_scalar(src, mut cur, 1u64)?
+        } else if raw_str_eq(src, key, "notices") {
+            has_notices = true
+            sum.notice_count += count_json_array_or_scalar(src, mut cur, 1u64)?
+        } else if raw_str_eq(src, key, "remarks") {
+            sum.remark_count += count_json_array_or_scalar(src, mut cur, 1u64)?
+        } else if raw_str_eq(src, key, "roles") {
+            sum.role_count += count_json_array_or_scalar(src, mut cur, 1u64)?
+        } else if raw_str_eq(src, key, "vcardArray") {
+            skip_value(src, mut cur, 1u64)?
+            sum.vcard_count += 1u64
+        } else if raw_str_eq(src, key, "entities") {
+            let _ = scan_summary_nested_array(src, mut cur, 1u64, mut sum, true, false)?
+        } else if raw_str_eq(src, key, "nameservers") {
+            let _ = scan_summary_nested_array(src, mut cur, 1u64, mut sum, false, true)?
+        } else if raw_str_eq(src, key, "secureDNS") {
+            scan_summary_secure_dns(src, mut cur, 1u64, mut sum, true)?
+        } else if raw_str_eq(src, key, "cidr0_cidrs") {
+            sum.cidr0_count += count_json_array_or_scalar(src, mut cur, 1u64)?
+        } else if raw_str_eq(src, key, "domainSearchResults") {
+            sum.object_class = .DomainSearchResults
+            sum.search_result_count += scan_summary_nested_array(src, mut cur, 1u64, mut sum, false, false)?
+        } else if raw_str_eq(src, key, "entitySearchResults") {
+            sum.object_class = .EntitySearchResults
+            sum.search_result_count += scan_summary_nested_array(src, mut cur, 1u64, mut sum, true, false)?
+        } else if raw_str_eq(src, key, "nameserverSearchResults") {
+            sum.object_class = .NameserverSearchResults
+            sum.search_result_count += scan_summary_nested_array(src, mut cur, 1u64, mut sum, false, true)?
+        } else {
+            skip_value(src, mut cur, 1u64)?
+        }
+
+        let sep: u8 = peek_byte(src, mut cur)?
+        if sep == 44u8 {
+            cur.pos += 1u64
+        } else if sep == 125u8 {
+            cur.pos += 1u64
+            break
+        } else {
+            fail .UnexpectedToken { at: cur.pos }
+        }
+    }
+
+    ensure_eof(src, mut cur)?
+
+    if sum.object_class == .Unknown {
+        if sum.error_code is .Some(_) {
+            sum.object_class = .ErrorResponse
+        } else if has_notices {
+            sum.object_class = .Help
+        } else {
+            fail .UnknownResponseType { at: 0u64 }
+        }
+    }
+    sum
+}

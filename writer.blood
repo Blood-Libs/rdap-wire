@@ -1,0 +1,931 @@
+/// Canonical RFC 9083 ICANN RDAP JSON Writer (`RdapWriter`, `write_response`,
+/// `write_response_str`) with complete RFC 8259 UTF-8 JSON string escaping.
+///
+/// Serializes all 10 `RdapResponse` classes (`Domain`, `Entity`, `Nameserver`,
+/// `Autnum`, `IpNetwork`, `*SearchResults`, `ErrorResponse`, `Help`) and RFC 7095
+/// `vcardArray` into strict RFC 9083 JSON that round-trips cleanly through both
+/// `rdap_wire.parse_response` and upstream Rust `icann-rdap-common`.
+namespace rdap_wire
+
+/// Reusable RFC 9083 JSON writer backed by `std.bytes.Bytes`.
+pub struct RdapWriter {
+    pub buf: std.bytes.Bytes
+}
+
+/// Construct a new `RdapWriter` with default capacity.
+pub fn RdapWriter.new() -> RdapWriter {
+    RdapWriter { buf: std.bytes.Bytes.with_capacity(512u64) }
+}
+
+/// Construct a new `RdapWriter` with preallocated byte capacity.
+pub fn RdapWriter.with_capacity(cap: u64) -> RdapWriter {
+    RdapWriter { buf: std.bytes.Bytes.with_capacity(cap) }
+}
+
+/// Clear the writer buffer for reuse without releasing capacity.
+pub fn RdapWriter.clear(mut w: RdapWriter) {
+    w.buf.clear()
+}
+
+/// Consume `RdapWriter` and return the encoded UTF-8 JSON byte vector.
+pub fn RdapWriter.into_vec(move w: RdapWriter) -> Vec<u8> {
+    w.buf.into_vec()
+}
+
+/// Consume `RdapWriter` and return the encoded UTF-8 JSON string.
+pub fn RdapWriter.into_str(move w: RdapWriter) -> str fails { RdapError } {
+    w.buf.into_str() catch {
+        std.Malformed { .. } => fail .InvalidWriterInput,
+    }
+}
+
+/// Lowercase hex digit `0..=15` -> `'0'..'9'` / `'a'..'f'`.
+@inline(always)
+priv fn hex_lower(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+/// Write a JSON-escaped string literal enclosed in double quotes `"..."`.
+/// Escapes `"`, `\`, `\b`, `\f`, `\n`, `\r`, `\t`, and all control chars `< 0x20` as `\u00xx`.
+pub fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8)
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    let i: u64 = 0u64
+    while i < n {
+        let hit: u64 = find_json_str_special(bs, i, n)
+        if hit > i {
+            out.push_bytes(bs[i..hit])
+        }
+        if hit >= n {
+            break
+        }
+        let c: u8 = bs[hit]
+        if c == 34u8 {
+            out.push_str("\\\"")
+        } else if c == 92u8 {
+            out.push_str("\\\\")
+        } else if c == 8u8 {
+            out.push_str("\\b")
+        } else if c == 12u8 {
+            out.push_str("\\f")
+        } else if c == 10u8 {
+            out.push_str("\\n")
+        } else if c == 13u8 {
+            out.push_str("\\r")
+        } else if c == 9u8 {
+            out.push_str("\\t")
+        } else {
+            out.push_str("\\u00")
+            out.push_byte(hex_lower((c >> 4u8) & 15u8))
+            out.push_byte(hex_lower(c & 15u8))
+        }
+        i = hit + 1u64
+    }
+    out.push_byte(34u8)
+}
+
+/// Write a comma if not the first field, then `"key":`.
+@inline(always)
+priv fn write_field_key(mut out: std.bytes.Bytes, mut first: bool, key: str) {
+    if !first {
+        out.push_byte(44u8)
+    }
+    first = false
+    push_json_str(mut out, key)
+    out.push_byte(58u8)
+}
+
+/// Write a JSON array of strings `["a","b"]`.
+priv fn write_str_array(mut out: std.bytes.Bytes, list: Vec<str>) {
+    out.push_byte(91u8)
+    let i: u64 = 0u64
+    while i < list.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        push_json_str(mut out, list[i])
+        i += 1u64
+    }
+    out.push_byte(93u8)
+}
+
+priv fn write_link(mut out: std.bytes.Bytes, l: Link) {
+    out.push_byte(123u8)
+    let first: bool = true
+    if l.value is .Some(v) {
+        write_field_key(mut out, mut first, "value")
+        push_json_str(mut out, v)
+    }
+    if l.rel is .Some(r) {
+        write_field_key(mut out, mut first, "rel")
+        push_json_str(mut out, r)
+    }
+    if l.href is .Some(h) {
+        write_field_key(mut out, mut first, "href")
+        push_json_str(mut out, h)
+    }
+    if !l.hreflang.is_empty() {
+        write_field_key(mut out, mut first, "hreflang")
+        write_str_array(mut out, l.hreflang)
+    }
+    if l.title is .Some(t) {
+        write_field_key(mut out, mut first, "title")
+        push_json_str(mut out, t)
+    }
+    if l.media is .Some(m) {
+        write_field_key(mut out, mut first, "media")
+        push_json_str(mut out, m)
+    }
+    if l.link_type is .Some(lt) {
+        write_field_key(mut out, mut first, "type")
+        push_json_str(mut out, lt)
+    }
+    out.push_byte(125u8)
+}
+
+priv fn write_links_array(mut out: std.bytes.Bytes, list: Vec<Link>) {
+    out.push_byte(91u8)
+    let i: u64 = 0u64
+    while i < list.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        write_link(mut out, list[i])
+        i += 1u64
+    }
+    out.push_byte(93u8)
+}
+
+priv fn write_notice(mut out: std.bytes.Bytes, nr: NoticeOrRemark) {
+    out.push_byte(123u8)
+    let first: bool = true
+    if nr.title is .Some(t) {
+        write_field_key(mut out, mut first, "title")
+        push_json_str(mut out, t)
+    }
+    if nr.notice_type is .Some(nt) {
+        write_field_key(mut out, mut first, "type")
+        push_json_str(mut out, nt)
+    }
+    if !nr.description.is_empty() {
+        write_field_key(mut out, mut first, "description")
+        write_str_array(mut out, nr.description)
+    }
+    if !nr.links.is_empty() {
+        write_field_key(mut out, mut first, "links")
+        write_links_array(mut out, nr.links)
+    }
+    out.push_byte(125u8)
+}
+
+priv fn write_notices_array(mut out: std.bytes.Bytes, list: Vec<NoticeOrRemark>) {
+    out.push_byte(91u8)
+    let i: u64 = 0u64
+    while i < list.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        write_notice(mut out, list[i])
+        i += 1u64
+    }
+    out.push_byte(93u8)
+}
+
+priv fn write_event(mut out: std.bytes.Bytes, ev: Event) {
+    out.push_byte(123u8)
+    let first: bool = true
+    if ev.event_action is .Some(a) {
+        write_field_key(mut out, mut first, "eventAction")
+        push_json_str(mut out, a)
+    }
+    if ev.event_actor is .Some(ac) {
+        write_field_key(mut out, mut first, "eventActor")
+        push_json_str(mut out, ac)
+    }
+    if ev.event_date is .Some(d) {
+        write_field_key(mut out, mut first, "eventDate")
+        push_json_str(mut out, d)
+    }
+    if !ev.links.is_empty() {
+        write_field_key(mut out, mut first, "links")
+        write_links_array(mut out, ev.links)
+    }
+    out.push_byte(125u8)
+}
+
+priv fn write_events_array(mut out: std.bytes.Bytes, list: Vec<Event>) {
+    out.push_byte(91u8)
+    let i: u64 = 0u64
+    while i < list.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        write_event(mut out, list[i])
+        i += 1u64
+    }
+    out.push_byte(93u8)
+}
+
+priv fn write_public_ids_array(mut out: std.bytes.Bytes, list: Vec<PublicId>) {
+    out.push_byte(91u8)
+    let i: u64 = 0u64
+    while i < list.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let pid: PublicId = list[i]
+        out.push_byte(123u8)
+        let first: bool = true
+        if pid.id_type is .Some(t) {
+            write_field_key(mut out, mut first, "type")
+            push_json_str(mut out, t)
+        }
+        if pid.identifier is .Some(id) {
+            write_field_key(mut out, mut first, "identifier")
+            push_json_str(mut out, id)
+        }
+        out.push_byte(125u8)
+        i += 1u64
+    }
+    out.push_byte(93u8)
+}
+
+priv fn write_ip_addresses(mut out: std.bytes.Bytes, ips: IpAddresses) {
+    out.push_byte(123u8)
+    let first: bool = true
+    if !ips.v4.is_empty() {
+        write_field_key(mut out, mut first, "v4")
+        write_str_array(mut out, ips.v4)
+    }
+    if !ips.v6.is_empty() {
+        write_field_key(mut out, mut first, "v6")
+        write_str_array(mut out, ips.v6)
+    }
+    out.push_byte(125u8)
+}
+
+priv fn write_variants_array(mut out: std.bytes.Bytes, list: Vec<Variant>) {
+    out.push_byte(91u8)
+    let i: u64 = 0u64
+    while i < list.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let v: Variant = list[i]
+        out.push_byte(123u8)
+        let first: bool = true
+        if !v.relations.is_empty() {
+            write_field_key(mut out, mut first, "relation")
+            write_str_array(mut out, v.relations)
+        }
+        if v.idn_table is .Some(tbl) {
+            write_field_key(mut out, mut first, "idnTable")
+            push_json_str(mut out, tbl)
+        }
+        if !v.variant_names.is_empty() {
+            write_field_key(mut out, mut first, "variantNames")
+            out.push_byte(91u8)
+            let j: u64 = 0u64
+            while j < v.variant_names.len() {
+                if j > 0u64 { out.push_byte(44u8) }
+                let vn: VariantName = v.variant_names[j]
+                out.push_byte(123u8)
+                let vf: bool = true
+                if vn.ldh_name is .Some(ln) {
+                    write_field_key(mut out, mut vf, "ldhName")
+                    push_json_str(mut out, ln)
+                }
+                if vn.unicode_name is .Some(un) {
+                    write_field_key(mut out, mut vf, "unicodeName")
+                    push_json_str(mut out, un)
+                }
+                out.push_byte(125u8)
+                j += 1u64
+            }
+            out.push_byte(93u8)
+        }
+        out.push_byte(125u8)
+        i += 1u64
+    }
+    out.push_byte(93u8)
+}
+
+priv fn write_secure_dns(mut out: std.bytes.Bytes, sd: SecureDns) {
+    out.push_byte(123u8)
+    let first: bool = true
+    if sd.zone_signed is .Some(zs) {
+        write_field_key(mut out, mut first, "zoneSigned")
+        out.push_str(if zs { "true" } else { "false" })
+    }
+    if sd.delegation_signed is .Some(ds) {
+        write_field_key(mut out, mut first, "delegationSigned")
+        out.push_str(if ds { "true" } else { "false" })
+    }
+    if sd.max_sig_life is .Some(msl) {
+        write_field_key(mut out, mut first, "maxSigLife")
+        out.push_u64(msl)
+    }
+    if !sd.ds_data.is_empty() {
+        write_field_key(mut out, mut first, "dsData")
+        out.push_byte(91u8)
+        let i: u64 = 0u64
+        while i < sd.ds_data.len() {
+            if i > 0u64 { out.push_byte(44u8) }
+            let ds: DsData = sd.ds_data[i]
+            out.push_byte(123u8)
+            let df: bool = true
+            if ds.key_tag is .Some(kt) {
+                write_field_key(mut out, mut df, "keyTag")
+                out.push_u64(kt.to_u64())
+            }
+            if ds.algorithm is .Some(alg) {
+                write_field_key(mut out, mut df, "algorithm")
+                out.push_u64(alg.to_u64())
+            }
+            if ds.digest is .Some(dig) {
+                write_field_key(mut out, mut df, "digest")
+                push_json_str(mut out, dig)
+            }
+            if ds.digest_type is .Some(dt) {
+                write_field_key(mut out, mut df, "digestType")
+                out.push_u64(dt.to_u64())
+            }
+            if !ds.links.is_empty() {
+                write_field_key(mut out, mut df, "links")
+                write_links_array(mut out, ds.links)
+            }
+            if !ds.events.is_empty() {
+                write_field_key(mut out, mut df, "events")
+                write_events_array(mut out, ds.events)
+            }
+            out.push_byte(125u8)
+            i += 1u64
+        }
+        out.push_byte(93u8)
+    }
+    if !sd.key_data.is_empty() {
+        write_field_key(mut out, mut first, "keyData")
+        out.push_byte(91u8)
+        let k: u64 = 0u64
+        while k < sd.key_data.len() {
+            if k > 0u64 { out.push_byte(44u8) }
+            let kd: KeyData = sd.key_data[k]
+            out.push_byte(123u8)
+            let kf: bool = true
+            if kd.flags is .Some(fl) {
+                write_field_key(mut out, mut kf, "flags")
+                out.push_u64(fl.to_u64())
+            }
+            if kd.protocol is .Some(pr) {
+                write_field_key(mut out, mut kf, "protocol")
+                out.push_u64(pr.to_u64())
+            }
+            if kd.public_key is .Some(pk) {
+                write_field_key(mut out, mut kf, "publicKey")
+                push_json_str(mut out, pk)
+            }
+            if kd.algorithm is .Some(alg) {
+                write_field_key(mut out, mut kf, "algorithm")
+                out.push_u64(alg.to_u64())
+            }
+            if !kd.links.is_empty() {
+                write_field_key(mut out, mut kf, "links")
+                write_links_array(mut out, kd.links)
+            }
+            if !kd.events.is_empty() {
+                write_field_key(mut out, mut kf, "events")
+                write_events_array(mut out, kd.events)
+            }
+            out.push_byte(125u8)
+            k += 1u64
+        }
+        out.push_byte(93u8)
+    }
+    out.push_byte(125u8)
+}
+
+priv fn write_cidr0_array(mut out: std.bytes.Bytes, list: Vec<Cidr0Cidr>) {
+    out.push_byte(91u8)
+    let i: u64 = 0u64
+    while i < list.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let c: Cidr0Cidr = list[i]
+        out.push_byte(123u8)
+        let first: bool = true
+        match c.kind {
+            .V4 => {
+                write_field_key(mut out, mut first, "v4prefix")
+                push_json_str(mut out, c.prefix)
+            }
+            .V6 => {
+                write_field_key(mut out, mut first, "v6prefix")
+                push_json_str(mut out, c.prefix)
+            }
+        }
+        if c.length is .Some(l) {
+            write_field_key(mut out, mut first, "length")
+            out.push_u64(l.to_u64())
+        }
+        out.push_byte(125u8)
+        i += 1u64
+    }
+    out.push_byte(93u8)
+}
+
+/// Write an RFC 7095 `vcardArray`: `["vcard",[[name,{params},type,value],...]]`.
+pub fn write_jcard(mut out: std.bytes.Bytes, jc: JCard) {
+    out.push_str("[\"vcard\",[")
+    let i: u64 = 0u64
+    while i < jc.properties.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let prop: JCardProperty = jc.properties[i]
+        out.push_byte(91u8)
+        push_json_str(mut out, prop.name)
+        out.push_byte(44u8)
+        // Params object
+        out.push_byte(123u8)
+        let pi: u64 = 0u64
+        while pi < prop.params.len() {
+            if pi > 0u64 { out.push_byte(44u8) }
+            let prm: JCardParam = prop.params[pi]
+            push_json_str(mut out, prm.name)
+            out.push_byte(58u8)
+            if prm.is_array || prm.values.len() != 1u64 {
+                write_str_array(mut out, prm.values)
+            } else {
+                push_json_str(mut out, prm.values[0u64])
+            }
+            pi += 1u64
+        }
+        out.push_byte(125u8)
+        out.push_byte(44u8)
+        push_json_str(mut out, prop.value_type)
+        out.push_byte(44u8)
+        match prop.value {
+            .Text(s) => push_json_str(mut out, s),
+            .TextList(vs) => write_str_array(mut out, vs),
+            .Bool(b) => out.push_str(if b { "true" } else { "false" }),
+            .Int(v) => out.push_i64(v),
+            .Null => out.push_str("null"),
+        }
+        out.push_byte(93u8)
+        i += 1u64
+    }
+    out.push_str("]]")
+}
+
+priv fn write_common_fields(
+    mut out: std.bytes.Bytes,
+    mut first: bool,
+    conformance: Vec<str>,
+    notices: Vec<NoticeOrRemark>,
+    lang: Option<str>,
+) {
+    if !conformance.is_empty() {
+        write_field_key(mut out, mut first, "rdapConformance")
+        write_str_array(mut out, conformance)
+    }
+    if lang is .Some(l) {
+        write_field_key(mut out, mut first, "lang")
+        push_json_str(mut out, l)
+    }
+    if !notices.is_empty() {
+        write_field_key(mut out, mut first, "notices")
+        write_notices_array(mut out, notices)
+    }
+}
+
+priv fn write_entity_obj(mut out: std.bytes.Bytes, e: Entity, depth: u64) fails { RdapError } {
+    if depth >= MAX_DEPTH {
+        fail .DepthLimitExceeded { at: 0u64 }
+    }
+    out.push_byte(123u8)
+    let first: bool = true
+    write_common_fields(mut out, mut first, e.rdap_conformance, e.notices, e.lang)
+    write_field_key(mut out, mut first, "objectClassName")
+    push_json_str(mut out, "entity")
+    if e.handle is .Some(h) {
+        write_field_key(mut out, mut first, "handle")
+        push_json_str(mut out, h)
+    }
+    if e.vcard is .Some(jc) {
+        write_field_key(mut out, mut first, "vcardArray")
+        write_jcard(mut out, jc)
+    }
+    if !e.roles.is_empty() {
+        write_field_key(mut out, mut first, "roles")
+        write_str_array(mut out, e.roles)
+    }
+    if !e.public_ids.is_empty() {
+        write_field_key(mut out, mut first, "publicIds")
+        write_public_ids_array(mut out, e.public_ids)
+    }
+    if !e.status.is_empty() {
+        write_field_key(mut out, mut first, "status")
+        write_str_array(mut out, e.status)
+    }
+    if !e.remarks.is_empty() {
+        write_field_key(mut out, mut first, "remarks")
+        write_notices_array(mut out, e.remarks)
+    }
+    if !e.links.is_empty() {
+        write_field_key(mut out, mut first, "links")
+        write_links_array(mut out, e.links)
+    }
+    if !e.events.is_empty() {
+        write_field_key(mut out, mut first, "events")
+        write_events_array(mut out, e.events)
+    }
+    if !e.as_event_actor.is_empty() {
+        write_field_key(mut out, mut first, "asEventActor")
+        write_events_array(mut out, e.as_event_actor)
+    }
+    if e.port43 is .Some(p) {
+        write_field_key(mut out, mut first, "port43")
+        push_json_str(mut out, p)
+    }
+    if !e.entities.is_empty() {
+        write_field_key(mut out, mut first, "entities")
+        write_entities_array(mut out, e.entities, depth + 1u64)?
+    }
+    if !e.networks.is_empty() {
+        write_field_key(mut out, mut first, "networks")
+        out.push_byte(91u8)
+        let i: u64 = 0u64
+        while i < e.networks.len() {
+            if i > 0u64 { out.push_byte(44u8) }
+            write_ip_network_obj(mut out, e.networks[i], depth + 1u64)?
+            i += 1u64
+        }
+        out.push_byte(93u8)
+    }
+    if !e.autnums.is_empty() {
+        write_field_key(mut out, mut first, "autnums")
+        out.push_byte(91u8)
+        let i: u64 = 0u64
+        while i < e.autnums.len() {
+            if i > 0u64 { out.push_byte(44u8) }
+            write_autnum_obj(mut out, e.autnums[i], depth + 1u64)?
+            i += 1u64
+        }
+        out.push_byte(93u8)
+    }
+    out.push_byte(125u8)
+}
+
+priv fn write_entities_array(mut out: std.bytes.Bytes, list: Vec<Entity>, depth: u64) fails { RdapError } {
+    out.push_byte(91u8)
+    let i: u64 = 0u64
+    while i < list.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        write_entity_obj(mut out, list[i], depth)?
+        i += 1u64
+    }
+    out.push_byte(93u8)
+}
+
+priv fn write_nameserver_obj(mut out: std.bytes.Bytes, ns: Nameserver, depth: u64) fails { RdapError } {
+    if depth >= MAX_DEPTH {
+        fail .DepthLimitExceeded { at: 0u64 }
+    }
+    out.push_byte(123u8)
+    let first: bool = true
+    write_common_fields(mut out, mut first, ns.rdap_conformance, ns.notices, ns.lang)
+    write_field_key(mut out, mut first, "objectClassName")
+    push_json_str(mut out, "nameserver")
+    if ns.handle is .Some(h) {
+        write_field_key(mut out, mut first, "handle")
+        push_json_str(mut out, h)
+    }
+    if ns.ldh_name is .Some(ln) {
+        write_field_key(mut out, mut first, "ldhName")
+        push_json_str(mut out, ln)
+    }
+    if ns.unicode_name is .Some(un) {
+        write_field_key(mut out, mut first, "unicodeName")
+        push_json_str(mut out, un)
+    }
+    if ns.ip_addresses is .Some(ips) {
+        write_field_key(mut out, mut first, "ipAddresses")
+        write_ip_addresses(mut out, ips)
+    }
+    if !ns.status.is_empty() {
+        write_field_key(mut out, mut first, "status")
+        write_str_array(mut out, ns.status)
+    }
+    if !ns.remarks.is_empty() {
+        write_field_key(mut out, mut first, "remarks")
+        write_notices_array(mut out, ns.remarks)
+    }
+    if !ns.links.is_empty() {
+        write_field_key(mut out, mut first, "links")
+        write_links_array(mut out, ns.links)
+    }
+    if !ns.events.is_empty() {
+        write_field_key(mut out, mut first, "events")
+        write_events_array(mut out, ns.events)
+    }
+    if ns.port43 is .Some(p) {
+        write_field_key(mut out, mut first, "port43")
+        push_json_str(mut out, p)
+    }
+    if !ns.entities.is_empty() {
+        write_field_key(mut out, mut first, "entities")
+        write_entities_array(mut out, ns.entities, depth + 1u64)?
+    }
+    out.push_byte(125u8)
+}
+
+priv fn write_autnum_obj(mut out: std.bytes.Bytes, a: Autnum, depth: u64) fails { RdapError } {
+    if depth >= MAX_DEPTH {
+        fail .DepthLimitExceeded { at: 0u64 }
+    }
+    out.push_byte(123u8)
+    let first: bool = true
+    write_common_fields(mut out, mut first, a.rdap_conformance, a.notices, a.lang)
+    write_field_key(mut out, mut first, "objectClassName")
+    push_json_str(mut out, "autnum")
+    if a.handle is .Some(h) {
+        write_field_key(mut out, mut first, "handle")
+        push_json_str(mut out, h)
+    }
+    if a.start_autnum is .Some(s) {
+        write_field_key(mut out, mut first, "startAutnum")
+        out.push_u64(s.to_u64())
+    }
+    if a.end_autnum is .Some(e) {
+        write_field_key(mut out, mut first, "endAutnum")
+        out.push_u64(e.to_u64())
+    }
+    if a.name is .Some(nm) {
+        write_field_key(mut out, mut first, "name")
+        push_json_str(mut out, nm)
+    }
+    if a.autnum_type is .Some(t) {
+        write_field_key(mut out, mut first, "type")
+        push_json_str(mut out, t)
+    }
+    if a.country is .Some(c) {
+        write_field_key(mut out, mut first, "country")
+        push_json_str(mut out, c)
+    }
+    if !a.status.is_empty() {
+        write_field_key(mut out, mut first, "status")
+        write_str_array(mut out, a.status)
+    }
+    if !a.remarks.is_empty() {
+        write_field_key(mut out, mut first, "remarks")
+        write_notices_array(mut out, a.remarks)
+    }
+    if !a.links.is_empty() {
+        write_field_key(mut out, mut first, "links")
+        write_links_array(mut out, a.links)
+    }
+    if !a.events.is_empty() {
+        write_field_key(mut out, mut first, "events")
+        write_events_array(mut out, a.events)
+    }
+    if a.port43 is .Some(p) {
+        write_field_key(mut out, mut first, "port43")
+        push_json_str(mut out, p)
+    }
+    if !a.entities.is_empty() {
+        write_field_key(mut out, mut first, "entities")
+        write_entities_array(mut out, a.entities, depth + 1u64)?
+    }
+    out.push_byte(125u8)
+}
+
+priv fn write_ip_network_obj(mut out: std.bytes.Bytes, net: IpNetwork, depth: u64) fails { RdapError } {
+    if depth >= MAX_DEPTH {
+        fail .DepthLimitExceeded { at: 0u64 }
+    }
+    out.push_byte(123u8)
+    let first: bool = true
+    write_common_fields(mut out, mut first, net.rdap_conformance, net.notices, net.lang)
+    write_field_key(mut out, mut first, "objectClassName")
+    push_json_str(mut out, "ip network")
+    if net.handle is .Some(h) {
+        write_field_key(mut out, mut first, "handle")
+        push_json_str(mut out, h)
+    }
+    if net.start_address is .Some(s) {
+        write_field_key(mut out, mut first, "startAddress")
+        push_json_str(mut out, s)
+    }
+    if net.end_address is .Some(e) {
+        write_field_key(mut out, mut first, "endAddress")
+        push_json_str(mut out, e)
+    }
+    if net.ip_version is .Some(v) {
+        write_field_key(mut out, mut first, "ipVersion")
+        push_json_str(mut out, v)
+    }
+    if net.name is .Some(nm) {
+        write_field_key(mut out, mut first, "name")
+        push_json_str(mut out, nm)
+    }
+    if net.network_type is .Some(t) {
+        write_field_key(mut out, mut first, "type")
+        push_json_str(mut out, t)
+    }
+    if net.country is .Some(c) {
+        write_field_key(mut out, mut first, "country")
+        push_json_str(mut out, c)
+    }
+    if net.parent_handle is .Some(ph) {
+        write_field_key(mut out, mut first, "parentHandle")
+        push_json_str(mut out, ph)
+    }
+    if !net.cidr0_cidrs.is_empty() {
+        write_field_key(mut out, mut first, "cidr0_cidrs")
+        write_cidr0_array(mut out, net.cidr0_cidrs)
+    }
+    if !net.status.is_empty() {
+        write_field_key(mut out, mut first, "status")
+        write_str_array(mut out, net.status)
+    }
+    if !net.remarks.is_empty() {
+        write_field_key(mut out, mut first, "remarks")
+        write_notices_array(mut out, net.remarks)
+    }
+    if !net.links.is_empty() {
+        write_field_key(mut out, mut first, "links")
+        write_links_array(mut out, net.links)
+    }
+    if !net.events.is_empty() {
+        write_field_key(mut out, mut first, "events")
+        write_events_array(mut out, net.events)
+    }
+    if net.port43 is .Some(p) {
+        write_field_key(mut out, mut first, "port43")
+        push_json_str(mut out, p)
+    }
+    if !net.entities.is_empty() {
+        write_field_key(mut out, mut first, "entities")
+        write_entities_array(mut out, net.entities, depth + 1u64)?
+    }
+    out.push_byte(125u8)
+}
+
+priv fn write_domain_obj(mut out: std.bytes.Bytes, d: Domain, depth: u64) fails { RdapError } {
+    if depth >= MAX_DEPTH {
+        fail .DepthLimitExceeded { at: 0u64 }
+    }
+    out.push_byte(123u8)
+    let first: bool = true
+    write_common_fields(mut out, mut first, d.rdap_conformance, d.notices, d.lang)
+    write_field_key(mut out, mut first, "objectClassName")
+    push_json_str(mut out, "domain")
+    if d.handle is .Some(h) {
+        write_field_key(mut out, mut first, "handle")
+        push_json_str(mut out, h)
+    }
+    if d.ldh_name is .Some(ln) {
+        write_field_key(mut out, mut first, "ldhName")
+        push_json_str(mut out, ln)
+    }
+    if d.unicode_name is .Some(un) {
+        write_field_key(mut out, mut first, "unicodeName")
+        push_json_str(mut out, un)
+    }
+    if !d.variants.is_empty() {
+        write_field_key(mut out, mut first, "variants")
+        write_variants_array(mut out, d.variants)
+    }
+    if !d.nameservers.is_empty() {
+        write_field_key(mut out, mut first, "nameservers")
+        out.push_byte(91u8)
+        let i: u64 = 0u64
+        while i < d.nameservers.len() {
+            if i > 0u64 { out.push_byte(44u8) }
+            write_nameserver_obj(mut out, d.nameservers[i], depth + 1u64)?
+            i += 1u64
+        }
+        out.push_byte(93u8)
+    }
+    if d.secure_dns is .Some(sd) {
+        write_field_key(mut out, mut first, "secureDNS")
+        write_secure_dns(mut out, sd)
+    }
+    if !d.public_ids.is_empty() {
+        write_field_key(mut out, mut first, "publicIds")
+        write_public_ids_array(mut out, d.public_ids)
+    }
+    if !d.status.is_empty() {
+        write_field_key(mut out, mut first, "status")
+        write_str_array(mut out, d.status)
+    }
+    if !d.remarks.is_empty() {
+        write_field_key(mut out, mut first, "remarks")
+        write_notices_array(mut out, d.remarks)
+    }
+    if !d.links.is_empty() {
+        write_field_key(mut out, mut first, "links")
+        write_links_array(mut out, d.links)
+    }
+    if !d.events.is_empty() {
+        write_field_key(mut out, mut first, "events")
+        write_events_array(mut out, d.events)
+    }
+    if d.port43 is .Some(p) {
+        write_field_key(mut out, mut first, "port43")
+        push_json_str(mut out, p)
+    }
+    if !d.entities.is_empty() {
+        write_field_key(mut out, mut first, "entities")
+        write_entities_array(mut out, d.entities, depth + 1u64)?
+    }
+    if d.network is .Some(nb) {
+        write_field_key(mut out, mut first, "network")
+        let nv: view IpNetwork = nb.view()
+        write_ip_network_obj(mut out, nv.clone(), depth + 1u64)?
+    }
+    out.push_byte(125u8)
+}
+
+/// Serialize any `RdapResponse` into `w.buf` as strict RFC 9083 JSON.
+pub fn RdapWriter.write_response(mut w: RdapWriter, resp: RdapResponse) fails { RdapError } {
+    match resp {
+        .Domain(d) => write_domain_obj(mut w.buf, d, 0u64)?,
+        .Entity(e) => write_entity_obj(mut w.buf, e, 0u64)?,
+        .Nameserver(ns) => write_nameserver_obj(mut w.buf, ns, 0u64)?,
+        .Autnum(a) => write_autnum_obj(mut w.buf, a, 0u64)?,
+        .IpNetwork(net) => write_ip_network_obj(mut w.buf, net, 0u64)?,
+        .DomainSearchResults(sr) => {
+            w.buf.push_byte(123u8)
+            let first: bool = true
+            write_common_fields(mut w.buf, mut first, sr.rdap_conformance, sr.notices, sr.lang)
+            write_field_key(mut w.buf, mut first, "domainSearchResults")
+            w.buf.push_byte(91u8)
+            let i: u64 = 0u64
+            while i < sr.results.len() {
+                if i > 0u64 { w.buf.push_byte(44u8) }
+                write_domain_obj(mut w.buf, sr.results[i], 1u64)?
+                i += 1u64
+            }
+            w.buf.push_byte(93u8)
+            w.buf.push_byte(125u8)
+        }
+        .EntitySearchResults(sr) => {
+            w.buf.push_byte(123u8)
+            let first: bool = true
+            write_common_fields(mut w.buf, mut first, sr.rdap_conformance, sr.notices, sr.lang)
+            write_field_key(mut w.buf, mut first, "entitySearchResults")
+            write_entities_array(mut w.buf, sr.results, 1u64)?
+            w.buf.push_byte(125u8)
+        }
+        .NameserverSearchResults(sr) => {
+            w.buf.push_byte(123u8)
+            let first: bool = true
+            write_common_fields(mut w.buf, mut first, sr.rdap_conformance, sr.notices, sr.lang)
+            write_field_key(mut w.buf, mut first, "nameserverSearchResults")
+            w.buf.push_byte(91u8)
+            let i: u64 = 0u64
+            while i < sr.results.len() {
+                if i > 0u64 { w.buf.push_byte(44u8) }
+                write_nameserver_obj(mut w.buf, sr.results[i], 1u64)?
+                i += 1u64
+            }
+            w.buf.push_byte(93u8)
+            w.buf.push_byte(125u8)
+        }
+        .ErrorResponse(er) => {
+            w.buf.push_byte(123u8)
+            let first: bool = true
+            write_common_fields(mut w.buf, mut first, er.rdap_conformance, er.notices, er.lang)
+            write_field_key(mut w.buf, mut first, "errorCode")
+            w.buf.push_u64(er.error_code.to_u64())
+            if er.title is .Some(t) {
+                write_field_key(mut w.buf, mut first, "title")
+                push_json_str(mut w.buf, t)
+            }
+            if !er.description.is_empty() {
+                write_field_key(mut w.buf, mut first, "description")
+                write_str_array(mut w.buf, er.description)
+            }
+            w.buf.push_byte(125u8)
+        }
+        .Help(h) => {
+            w.buf.push_byte(123u8)
+            let first: bool = true
+            if !h.rdap_conformance.is_empty() {
+                write_field_key(mut w.buf, mut first, "rdapConformance")
+                write_str_array(mut w.buf, h.rdap_conformance)
+            }
+            if h.lang is .Some(l) {
+                write_field_key(mut w.buf, mut first, "lang")
+                push_json_str(mut w.buf, l)
+            }
+            // Always emit "notices" on Help so upstream icann-rdap-common recognizes Help
+            write_field_key(mut w.buf, mut first, "notices")
+            write_notices_array(mut w.buf, h.notices)
+            w.buf.push_byte(125u8)
+        }
+    }
+}
+
+/// Encode an `RdapResponse` to canonical RFC 9083 UTF-8 JSON bytes.
+pub fn write_response(resp: RdapResponse) -> Vec<u8> fails { RdapError } {
+    let w: RdapWriter = RdapWriter.new()
+    w.write_response(resp)?
+    w.into_vec()
+}
+
+/// Encode an `RdapResponse` to a canonical RFC 9083 UTF-8 JSON string.
+pub fn write_response_str(resp: RdapResponse) -> str fails { RdapError } {
+    let w: RdapWriter = RdapWriter.new()
+    w.write_response(resp)?
+    w.into_str()?
+}

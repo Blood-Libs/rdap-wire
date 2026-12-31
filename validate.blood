@@ -1,0 +1,580 @@
+/// RFC 9083 ICANN RDAP Conformance Validator (`validate_response` -> `Vec<CheckItem>`)
+/// and zero-allocation RFC 3339 date-time validator (`is_valid_rfc3339`).
+///
+/// Audits:
+/// - `rdapConformance` presence, `"rdap_level_0"`, and `"cidr0"` when `cidr0_cidrs` is present
+/// - Non-empty `handle`, `ldhName`/`unicodeName` on domains & nameservers
+/// - `Event` required `eventAction` (against IANA RFC 9083 §10.2.3 registry) and RFC 3339 `eventDate`
+/// - `IpNetwork` `ipVersion` (`"v4"`/`"v6"`), address range, and CIDR0 prefix length bounds
+/// - `Autnum` `startAutnum <= endAutnum`
+/// - `Link` required `href`, `rel`, and `value` (RFC 9083 §4.2)
+/// - `Notice`/`Remark` non-empty `description`
+/// - `JCard` RFC 7095 `"version"` and `"fn"` structure
+/// - `SecureDns` required fields on `dsData` (`keyTag`, `algorithm`, `digestType`, `digest`)
+///   and `keyData` (`flags`, `protocol`, `algorithm`, `publicKey`)
+/// - `ErrorResponse` HTTP status code range `100..=599`
+namespace rdap_wire
+
+/// Diagnostic severity level for an RFC 9083 conformance finding.
+@derive(Copy, Eq, Show)
+pub enum Severity {
+    Info
+    Warning
+    Error
+}
+
+/// Specific RFC 9083 / RFC 7095 / CIDR0 conformance check identifier.
+@derive(Copy, Eq, Show)
+pub enum CheckCode {
+    MissingRdapConformance
+    MissingRdapLevel0
+    EmptyConformanceEntry
+    EmptyHandle
+    MissingEventAction
+    UnregisteredEventAction
+    MissingEventDate
+    InvalidEventDateRfc3339
+    InvalidIpVersion
+    MissingIpAddressRange
+    MissingAutnumRange
+    InvalidAutnumRange
+    LinkMissingHref
+    LinkMissingRel
+    LinkMissingValue
+    NoticeMissingDescription
+    VCardEmpty
+    VCardMissingVersion
+    VCardMissingFn
+    SecureDnsMissingRecords
+    DsDataMissingFields
+    KeyDataMissingFields
+    Cidr0InvalidPrefixLength
+    Cidr0MissingConformance
+    MissingDomainName
+    MissingNameserverName
+    InvalidErrorCode
+}
+
+/// One conformance finding returned by `validate_response`.
+@derive(Eq, Show)
+pub struct CheckItem {
+    /// Severity (`Info`, `Warning`, or `Error`).
+    pub severity: Severity
+    /// Structured check identifier.
+    pub code: CheckCode
+    /// JSON-like path where the finding occurred (e.g. `"$.events[0]"`, `"$.entities[1].vcardArray"`).
+    pub path: str
+    /// Human-readable explanation.
+    pub message: str
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation RFC 3339 Date-Time Validator
+// ---------------------------------------------------------------------------
+
+/// Parse `count` ASCII decimal digits starting at `at`, returning `Option<u32>`.
+@inline(always)
+priv fn parse_fixed_digits(bs: [u8], at: u64, count: u64) -> Option<u32> {
+    if at + count > bs.len() {
+        return .None
+    }
+    let acc: u32 = 0u32
+    let i: u64 = 0u64
+    while i < count {
+        let c: u8 = bs[at + i]
+        if c < 48u8 || c > 57u8 {
+            return .None
+        }
+        acc = acc * 10u32 + (c - 48u8).to_u32()
+        i += 1u64
+    }
+    .Some(acc)
+}
+
+/// Return days in Gregorian month `m` (`1..=12`) of year `y`.
+@inline(always)
+priv fn days_in_month(y: u32, m: u32) -> u32 {
+    if m == 1u32 || m == 3u32 || m == 5u32 || m == 7u32
+        || m == 8u32 || m == 10u32 || m == 12u32 {
+        31u32
+    } else if m == 4u32 || m == 6u32 || m == 9u32 || m == 11u32 {
+        30u32
+    } else if m == 2u32 {
+        let leap: bool = (y % 4u32 == 0u32 && y % 100u32 != 0u32) || (y % 400u32 == 0u32)
+        if leap { 29u32 } else { 28u32 }
+    } else {
+        0u32
+    }
+}
+
+/// Validate an RFC 3339 date-time string (`YYYY-MM-DDTHH:MM:SS[.frac](Z|±HH:MM)`)
+/// with Gregorian leap-year calendar validation and **zero heap allocations**.
+pub fn is_valid_rfc3339_bytes(bs: [u8]) -> bool {
+    let n: u64 = bs.len()
+    // Minimum length: "YYYY-MM-DDTHH:MM:SSZ" = 20 bytes
+    if n < 20u64 {
+        return false
+    }
+    let .Some(year) = parse_fixed_digits(bs, 0u64, 4u64) else { return false }
+    if bs[4u64] != 45u8 { return false }
+    let .Some(month) = parse_fixed_digits(bs, 5u64, 2u64) else { return false }
+    if bs[7u64] != 45u8 { return false }
+    let .Some(day) = parse_fixed_digits(bs, 8u64, 2u64) else { return false }
+
+    if month < 1u32 || month > 12u32 { return false }
+    let max_day: u32 = days_in_month(year, month)
+    if day < 1u32 || day > max_day { return false }
+
+    // RFC 3339 allows 'T', 't', or space as separator
+    let sep: u8 = bs[10u64]
+    if sep != 84u8 && sep != 116u8 && sep != 32u8 { return false }
+
+    let .Some(hour) = parse_fixed_digits(bs, 11u64, 2u64) else { return false }
+    if bs[13u64] != 58u8 { return false }
+    let .Some(min) = parse_fixed_digits(bs, 14u64, 2u64) else { return false }
+    if bs[16u64] != 58u8 { return false }
+    let .Some(sec) = parse_fixed_digits(bs, 17u64, 2u64) else { return false }
+
+    // Allow leap second 60 per RFC 3339
+    if hour > 23u32 || min > 59u32 || sec > 60u32 { return false }
+
+    let pos: u64 = 19u64
+    // Optional fractional seconds
+    if pos < n && bs[pos] == 46u8 {
+        pos += 1u64
+        let frac_start: u64 = pos
+        while pos < n && bs[pos] >= 48u8 && bs[pos] <= 57u8 {
+            pos += 1u64
+        }
+        if pos == frac_start {
+            return false
+        }
+    }
+
+    if pos >= n {
+        return false
+    }
+    let tz: u8 = bs[pos]
+    if tz == 90u8 || tz == 122u8 {
+        return pos + 1u64 == n
+    }
+    if tz == 43u8 || tz == 45u8 {
+        if pos + 6u64 != n {
+            return false
+        }
+        let .Some(tzh) = parse_fixed_digits(bs, pos + 1u64, 2u64) else { return false }
+        if bs[pos + 3u64] != 58u8 { return false }
+        let .Some(tzm) = parse_fixed_digits(bs, pos + 4u64, 2u64) else { return false }
+        return tzh <= 23u32 && tzm <= 59u32
+    }
+    false
+}
+
+/// Validate an RFC 3339 date-time string.
+pub fn is_valid_rfc3339(s: str) -> bool {
+    let bs: [u8] = s
+    is_valid_rfc3339_bytes(bs)
+}
+
+/// True if `action` is a registered IANA RDAP Event Action (RFC 9083 §10.2.3).
+pub fn is_registered_event_action(action: str) -> bool {
+    action == "registration"
+        || action == "reregistration"
+        || action == "last changed"
+        || action == "expiration"
+        || action == "deletion"
+        || action == "reinstantiation"
+        || action == "transfer"
+        || action == "locked"
+        || action == "unlocked"
+        || action == "last update of RDAP database"
+        || action == "registrar expiration"
+        || action == "enum validation expiration"
+}
+
+// ---------------------------------------------------------------------------
+// Conformance Check Helpers
+// ---------------------------------------------------------------------------
+
+priv fn push_check(mut items: Vec<CheckItem>, severity: Severity, code: CheckCode, path: str, message: str) {
+    items.push(CheckItem { severity, code, path: path.clone(), message: message.clone() })
+}
+
+priv fn validate_conformance(
+    conformance: Vec<str>,
+    require_cidr0: bool,
+    mut items: Vec<CheckItem>,
+) {
+    if conformance.is_empty() {
+        push_check(mut items, .Error, .MissingRdapConformance, "$.rdapConformance", "missing top-level rdapConformance array")
+        return
+    }
+    let has_level0: bool = false
+    let has_cidr0: bool = false
+    let i: u64 = 0u64
+    while i < conformance.len() {
+        let entry: str = conformance[i]
+        if is_blank_str(entry) {
+            push_check(mut items, .Error, .EmptyConformanceEntry, "$.rdapConformance[$i]", "rdapConformance entry is empty")
+        } else if entry == RDAP_LEVEL_0 {
+            has_level0 = true
+        } else if entry == RDAP_EXT_CIDR0 {
+            has_cidr0 = true
+        }
+        i += 1u64
+    }
+    if !has_level0 {
+        push_check(mut items, .Error, .MissingRdapLevel0, "$.rdapConformance", "rdapConformance does not include 'rdap_level_0'")
+    }
+    if require_cidr0 && !has_cidr0 {
+        push_check(mut items, .Warning, .Cidr0MissingConformance, "$.rdapConformance", "cidr0_cidrs present without 'cidr0' in rdapConformance")
+    }
+}
+
+priv fn validate_links(links: Vec<Link>, base_path: str, mut items: Vec<CheckItem>) {
+    let i: u64 = 0u64
+    while i < links.len() {
+        let l: Link = links[i]
+        let p: str = "$base_path[$i]"
+        let href_ok: bool = if l.href is .Some(h) { !is_blank_str(h) } else { false }
+        if !href_ok {
+            push_check(mut items, .Error, .LinkMissingHref, p, "link is missing required non-empty 'href'")
+        }
+        let rel_ok: bool = if l.rel is .Some(r) { !is_blank_str(r) } else { false }
+        if !rel_ok {
+            push_check(mut items, .Error, .LinkMissingRel, p, "link is missing required non-empty 'rel'")
+        }
+        let val_ok: bool = if l.value is .Some(v) { !is_blank_str(v) } else { false }
+        if !val_ok {
+            push_check(mut items, .Warning, .LinkMissingValue, p, "link is missing RFC 9083 'value' context URI")
+        }
+        i += 1u64
+    }
+}
+
+priv fn validate_notices(list: Vec<NoticeOrRemark>, base_path: str, mut items: Vec<CheckItem>) {
+    let i: u64 = 0u64
+    while i < list.len() {
+        let nr: NoticeOrRemark = list[i]
+        let p: str = "$base_path[$i]"
+        if nr.description.is_empty() {
+            push_check(mut items, .Error, .NoticeMissingDescription, p, "notice/remark is missing required 'description' array")
+        }
+        validate_links(nr.links, "$p.links", mut items)
+        i += 1u64
+    }
+}
+
+priv fn validate_events(events: Vec<Event>, base_path: str, mut items: Vec<CheckItem>) {
+    let i: u64 = 0u64
+    while i < events.len() {
+        let ev: Event = events[i]
+        let p: str = "$base_path[$i]"
+        match ev.event_action {
+            .None => push_check(mut items, .Error, .MissingEventAction, p, "event is missing required 'eventAction'"),
+            .Some(act) => {
+                if is_blank_str(act) {
+                    push_check(mut items, .Error, .MissingEventAction, p, "event 'eventAction' is empty")
+                } else if !is_registered_event_action(act) {
+                    push_check(mut items, .Warning, .UnregisteredEventAction, p, "eventAction '$act' is not in IANA RDAP Event Actions registry")
+                }
+            }
+        }
+        match ev.event_date {
+            .None => push_check(mut items, .Error, .MissingEventDate, p, "event is missing required 'eventDate'"),
+            .Some(dt) => {
+                if !is_valid_rfc3339(dt) {
+                    push_check(mut items, .Error, .InvalidEventDateRfc3339, p, "eventDate '$dt' is not a valid RFC 3339 timestamp")
+                }
+            }
+        }
+        validate_links(ev.links, "$p.links", mut items)
+        i += 1u64
+    }
+}
+
+priv fn validate_handle(handle: Option<str>, base_path: str, mut items: Vec<CheckItem>) {
+    if handle is .Some(h) {
+        if is_blank_str(h) {
+            push_check(mut items, .Error, .EmptyHandle, "$base_path.handle", "handle is present but empty/whitespace")
+        }
+    }
+}
+
+priv fn validate_jcard(jc: JCard, base_path: str, mut items: Vec<CheckItem>) {
+    if jc.properties.is_empty() {
+        push_check(mut items, .Error, .VCardEmpty, base_path, "vcardArray contains zero properties")
+        return
+    }
+    if jc.version() is .None {
+        push_check(mut items, .Error, .VCardMissingVersion, base_path, "vcardArray is missing required 'version' property")
+    }
+    if jc.fn_name() is .None {
+        push_check(mut items, .Warning, .VCardMissingFn, base_path, "vcardArray is missing 'fn' formatted name property")
+    }
+}
+
+priv fn validate_secure_dns(sd: SecureDns, base_path: str, mut items: Vec<CheckItem>) {
+    if sd.delegation_signed is .Some(true) {
+        if sd.ds_data.is_empty() && sd.key_data.is_empty() {
+            push_check(mut items, .Error, .SecureDnsMissingRecords, base_path, "delegationSigned is true but neither dsData nor keyData is present")
+        }
+    }
+    let i: u64 = 0u64
+    while i < sd.ds_data.len() {
+        let ds: DsData = sd.ds_data[i]
+        let p: str = "$base_path.dsData[$i]"
+        let digest_ok: bool = if ds.digest is .Some(d) { !is_blank_str(d) } else { false }
+        if ds.key_tag is .None || ds.algorithm is .None || ds.digest_type is .None || !digest_ok {
+            push_check(mut items, .Error, .DsDataMissingFields, p, "dsData requires keyTag, algorithm, digestType, and non-empty digest")
+        }
+        validate_links(ds.links, "$p.links", mut items)
+        validate_events(ds.events, "$p.events", mut items)
+        i += 1u64
+    }
+    let k: u64 = 0u64
+    while k < sd.key_data.len() {
+        let kd: KeyData = sd.key_data[k]
+        let p: str = "$base_path.keyData[$k]"
+        let pk_ok: bool = if kd.public_key is .Some(pk) { !is_blank_str(pk) } else { false }
+        if kd.flags is .None || kd.protocol is .None || kd.algorithm is .None || !pk_ok {
+            push_check(mut items, .Error, .KeyDataMissingFields, p, "keyData requires flags, protocol, algorithm, and non-empty publicKey")
+        }
+        validate_links(kd.links, "$p.links", mut items)
+        validate_events(kd.events, "$p.events", mut items)
+        k += 1u64
+    }
+}
+
+priv fn validate_entity_rec(ent: Entity, base_path: str, depth: u64, mut items: Vec<CheckItem>) {
+    validate_handle(ent.handle, base_path, mut items)
+    if ent.vcard is .Some(jc) {
+        validate_jcard(jc, "$base_path.vcardArray", mut items)
+    }
+    validate_links(ent.links, "$base_path.links", mut items)
+    validate_events(ent.events, "$base_path.events", mut items)
+    validate_events(ent.as_event_actor, "$base_path.asEventActor", mut items)
+    validate_notices(ent.remarks, "$base_path.remarks", mut items)
+    if depth < MAX_DEPTH {
+        let i: u64 = 0u64
+        while i < ent.entities.len() {
+            validate_entity_rec(ent.entities[i], "$base_path.entities[$i]", depth + 1u64, mut items)
+            i += 1u64
+        }
+        let ni: u64 = 0u64
+        while ni < ent.networks.len() {
+            validate_ip_network_inner(ent.networks[ni], "$base_path.networks[$ni]", depth + 1u64, mut items)
+            ni += 1u64
+        }
+        let ai: u64 = 0u64
+        while ai < ent.autnums.len() {
+            validate_autnum_inner(ent.autnums[ai], "$base_path.autnums[$ai]", depth + 1u64, mut items)
+            ai += 1u64
+        }
+    }
+}
+
+priv fn validate_nameserver_inner(ns: Nameserver, base_path: str, depth: u64, mut items: Vec<CheckItem>) {
+    validate_handle(ns.handle, base_path, mut items)
+    let has_ldh: bool = if ns.ldh_name is .Some(s) { !is_blank_str(s) } else { false }
+    let has_uni: bool = if ns.unicode_name is .Some(s) { !is_blank_str(s) } else { false }
+    if !has_ldh && !has_uni {
+        push_check(mut items, .Error, .MissingNameserverName, base_path, "nameserver requires non-empty ldhName or unicodeName")
+    }
+    validate_links(ns.links, "$base_path.links", mut items)
+    validate_events(ns.events, "$base_path.events", mut items)
+    validate_notices(ns.remarks, "$base_path.remarks", mut items)
+    if depth < MAX_DEPTH {
+        let i: u64 = 0u64
+        while i < ns.entities.len() {
+            validate_entity_rec(ns.entities[i], "$base_path.entities[$i]", depth + 1u64, mut items)
+            i += 1u64
+        }
+    }
+}
+
+priv fn validate_autnum_inner(a: Autnum, base_path: str, depth: u64, mut items: Vec<CheckItem>) {
+    validate_handle(a.handle, base_path, mut items)
+    match a.start_autnum {
+        .None => push_check(mut items, .Error, .MissingAutnumRange, base_path, "autnum is missing 'startAutnum'"),
+        .Some(s) => match a.end_autnum {
+            .None => push_check(mut items, .Error, .MissingAutnumRange, base_path, "autnum is missing 'endAutnum'"),
+            .Some(e) => {
+                if s > e {
+                    push_check(mut items, .Error, .InvalidAutnumRange, base_path, "startAutnum ($s) is greater than endAutnum ($e)")
+                }
+            }
+        }
+    }
+    validate_links(a.links, "$base_path.links", mut items)
+    validate_events(a.events, "$base_path.events", mut items)
+    validate_notices(a.remarks, "$base_path.remarks", mut items)
+    if depth < MAX_DEPTH {
+        let i: u64 = 0u64
+        while i < a.entities.len() {
+            validate_entity_rec(a.entities[i], "$base_path.entities[$i]", depth + 1u64, mut items)
+            i += 1u64
+        }
+    }
+}
+
+priv fn validate_ip_network_inner(net: IpNetwork, base_path: str, depth: u64, mut items: Vec<CheckItem>) {
+    validate_handle(net.handle, base_path, mut items)
+    match net.ip_version {
+        .None => push_check(mut items, .Error, .InvalidIpVersion, "$base_path.ipVersion", "ip network is missing 'ipVersion' ('v4' or 'v6')"),
+        .Some(v) => {
+            if v != "v4" && v != "v6" {
+                push_check(mut items, .Error, .InvalidIpVersion, "$base_path.ipVersion", "ipVersion '$v' must be 'v4' or 'v6'")
+            }
+        }
+    }
+    let has_start: bool = if net.start_address is .Some(s) { !is_blank_str(s) } else { false }
+    let has_end: bool = if net.end_address is .Some(s) { !is_blank_str(s) } else { false }
+    if !has_start || !has_end {
+        push_check(mut items, .Error, .MissingIpAddressRange, base_path, "ip network requires non-empty startAddress and endAddress")
+    }
+    let ci: u64 = 0u64
+    while ci < net.cidr0_cidrs.len() {
+        let c: Cidr0Cidr = net.cidr0_cidrs[ci]
+        let max_len: u8 = match c.kind { .V4 => 32u8, .V6 => 128u8 }
+        match c.length {
+            .None => push_check(mut items, .Error, .Cidr0InvalidPrefixLength, "$base_path.cidr0_cidrs[$ci]", "cidr0 entry is missing prefix length"),
+            .Some(l) => {
+                if l > max_len {
+                    push_check(mut items, .Error, .Cidr0InvalidPrefixLength, "$base_path.cidr0_cidrs[$ci]", "cidr0 prefix length $l exceeds maximum $max_len")
+                }
+            }
+        }
+        ci += 1u64
+    }
+    validate_links(net.links, "$base_path.links", mut items)
+    validate_events(net.events, "$base_path.events", mut items)
+    validate_notices(net.remarks, "$base_path.remarks", mut items)
+    if depth < MAX_DEPTH {
+        let i: u64 = 0u64
+        while i < net.entities.len() {
+            validate_entity_rec(net.entities[i], "$base_path.entities[$i]", depth + 1u64, mut items)
+            i += 1u64
+        }
+    }
+}
+
+priv fn validate_domain_inner(d: Domain, base_path: str, depth: u64, mut items: Vec<CheckItem>) {
+    validate_handle(d.handle, base_path, mut items)
+    let has_ldh: bool = if d.ldh_name is .Some(s) { !is_blank_str(s) } else { false }
+    let has_uni: bool = if d.unicode_name is .Some(s) { !is_blank_str(s) } else { false }
+    if !has_ldh && !has_uni {
+        push_check(mut items, .Error, .MissingDomainName, base_path, "domain requires non-empty ldhName or unicodeName")
+    }
+    if d.secure_dns is .Some(sd) {
+        validate_secure_dns(sd, "$base_path.secureDNS", mut items)
+    }
+    validate_links(d.links, "$base_path.links", mut items)
+    validate_events(d.events, "$base_path.events", mut items)
+    validate_notices(d.remarks, "$base_path.remarks", mut items)
+    if depth < MAX_DEPTH {
+        let ni: u64 = 0u64
+        while ni < d.nameservers.len() {
+            validate_nameserver_inner(d.nameservers[ni], "$base_path.nameservers[$ni]", depth + 1u64, mut items)
+            ni += 1u64
+        }
+        let ei: u64 = 0u64
+        while ei < d.entities.len() {
+            validate_entity_rec(d.entities[ei], "$base_path.entities[$ei]", depth + 1u64, mut items)
+            ei += 1u64
+        }
+        if d.network is .Some(nb) {
+            let net_view: view IpNetwork = nb.view()
+            validate_ip_network_inner(net_view.clone(), "$base_path.network", depth + 1u64, mut items)
+        }
+    }
+}
+
+/// Validate any parsed RFC 9083 `RdapResponse`, returning all conformance findings.
+pub fn validate_response(resp: RdapResponse) -> Vec<CheckItem> {
+    let items: Vec<CheckItem> = []
+    match resp {
+        .Domain(d) => {
+            let need_cidr0: bool = if d.network is .Some(nb) {
+                let nv: view IpNetwork = nb.view()
+                !nv.cidr0_cidrs.is_empty()
+            } else {
+                false
+            }
+            validate_conformance(d.rdap_conformance, need_cidr0, mut items)
+            validate_notices(d.notices, "$.notices", mut items)
+            validate_domain_inner(d, "$", 0u64, mut items)
+        }
+        .Entity(e) => {
+            validate_conformance(e.rdap_conformance, false, mut items)
+            validate_notices(e.notices, "$.notices", mut items)
+            validate_entity_rec(e, "$", 0u64, mut items)
+        }
+        .Nameserver(ns) => {
+            validate_conformance(ns.rdap_conformance, false, mut items)
+            validate_notices(ns.notices, "$.notices", mut items)
+            validate_nameserver_inner(ns, "$", 0u64, mut items)
+        }
+        .Autnum(a) => {
+            validate_conformance(a.rdap_conformance, false, mut items)
+            validate_notices(a.notices, "$.notices", mut items)
+            validate_autnum_inner(a, "$", 0u64, mut items)
+        }
+        .IpNetwork(net) => {
+            validate_conformance(net.rdap_conformance, !net.cidr0_cidrs.is_empty(), mut items)
+            validate_notices(net.notices, "$.notices", mut items)
+            validate_ip_network_inner(net, "$", 0u64, mut items)
+        }
+        .DomainSearchResults(sr) => {
+            validate_conformance(sr.rdap_conformance, false, mut items)
+            validate_notices(sr.notices, "$.notices", mut items)
+            let i: u64 = 0u64
+            while i < sr.results.len() {
+                validate_domain_inner(sr.results[i], "$.domainSearchResults[$i]", 1u64, mut items)
+                i += 1u64
+            }
+        }
+        .EntitySearchResults(sr) => {
+            validate_conformance(sr.rdap_conformance, false, mut items)
+            validate_notices(sr.notices, "$.notices", mut items)
+            let i: u64 = 0u64
+            while i < sr.results.len() {
+                validate_entity_rec(sr.results[i], "$.entitySearchResults[$i]", 1u64, mut items)
+                i += 1u64
+            }
+        }
+        .NameserverSearchResults(sr) => {
+            validate_conformance(sr.rdap_conformance, false, mut items)
+            validate_notices(sr.notices, "$.notices", mut items)
+            let i: u64 = 0u64
+            while i < sr.results.len() {
+                validate_nameserver_inner(sr.results[i], "$.nameserverSearchResults[$i]", 1u64, mut items)
+                i += 1u64
+            }
+        }
+        .ErrorResponse(er) => {
+            validate_conformance(er.rdap_conformance, false, mut items)
+            validate_notices(er.notices, "$.notices", mut items)
+            if er.error_code < 100u16 || er.error_code > 599u16 {
+                push_check(mut items, .Error, .InvalidErrorCode, "$.errorCode", "errorCode must be an HTTP status code in 100..=599")
+            }
+        }
+        .Help(h) => {
+            validate_conformance(h.rdap_conformance, false, mut items)
+            validate_notices(h.notices, "$.notices", mut items)
+        }
+    }
+    items
+}
+
+/// Return true if any finding in `items` has `Severity.Error`.
+pub fn has_errors(items: Vec<CheckItem>) -> bool {
+    let i: u64 = 0u64
+    while i < items.len() {
+        if items[i].severity == .Error {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
