@@ -1,0 +1,30 @@
+# rdap-wire (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) RFC 9083/9082 ICANN RDAP & RFC 7095 jCard codec: single-pass SIMD typed JSON parser, zero-alloc RdapSummaryScanner, CIDR0, SecureDNS, validator & RdapWriter
+
+- Version: v0.1.0
+- Package name: rdap_wire
+- Install: `blood pkg add github:Blood-Libs/rdap-wire@v0.1.0 --name rdap_wire`
+- License: Apache-2.0
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Wire & Network Protocols
+- Repository: https://github.com/Blood-Libs/rdap-wire
+- Docs: https://blood-libs.github.io/rdap-wire/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.329 ms vs Rust 1.511 ms (4.60x Rust/Blood)
+- WASM32: Blood 0.613 ms vs Rust 1.661 ms
+- Native ELF: Blood 373.0 KiB vs Rust 939.1 KiB (-60%)
+- Peak RSS: Blood 2164 KiB vs Rust 2764 KiB (-22%)
+
+## Modules (9 source files, 7158 LOC, 54 pub fn)
+- `error.blood` (236 LOC, 6 pub fn, 6 pub types)
+- `jcard.blood` (581 LOC, 1 pub fn, 5 pub types)
+- `parser.blood` (1552 LOC, 7 pub fn, 0 pub types)
+- `query.blood` (369 LOC, 5 pub fn, 4 pub types)
+- `scanner.blood` (694 LOC, 23 pub fn, 2 pub types)
+- `types.blood` (693 LOC, 2 pub fn, 24 pub types)
+- `validate.blood` (580 LOC, 5 pub fn, 3 pub types)
+- `view.blood` (474 LOC, 1 pub fn, 3 pub types)
+- `writer.blood` (931 LOC, 4 pub fn, 1 pub types)
